@@ -30,8 +30,6 @@ TOP_K="${TOP_K:-10}"               # Maximum raw sessions per answer
 WORKERS="${WORKERS:-4}"             # Number of index construction workers
 
 EXTRACTOR_MODEL="${EXTRACTOR_MODEL:-gpt-5-nano-2025-08-07}"
-VERIFIER_MODEL="${VERIFIER_MODEL:-gpt-5-mini}"
-EMBEDDING_MODEL="${EMBEDDING_MODEL:-text-embedding-3-small}"
 SELECTOR_MODEL="${SELECTOR_MODEL:-gpt-5-nano-2025-08-07}"
 ANSWER_MODEL="${ANSWER_MODEL:-gpt-5-mini}"
 
@@ -93,8 +91,6 @@ printf '\n[2/6] Build the RepeatMem index\n'
   --artifact-root "$OUT/index-build" \
   --output-index "$INDEX" \
   --extractor-model "$EXTRACTOR_MODEL" \
-  --verifier-model "$VERIFIER_MODEL" \
-  --embedding-model "$EMBEDDING_MODEL" \
   --workers "$WORKERS"
 
 # ── 5. Run retrieval, answer generation, and evaluation for each baseline ───────────────

@@ -1,22 +1,31 @@
 # RepeatMem
 
-이 저장소는 LongMemEval 원문으로 RepeatMem의 entity → document 역색인을 자동 구축하고, A-Mem·Mem0·LightMem의 native retrieval을 같은 원문 문서 예산에서 각각 비교한다.
+This repository builds a RepeatMem phrase-to-document inverted index over
+LongMemEval sessions and compares A-Mem, Mem0, and LightMem under the same raw
+document budget.
 
-구현은 BEAM의 단어 점수 기반 `RepeatIndex`가 아니다. `MemoryData/benchmark/longmemeval/build_repetative_memory_blind.py`와 실행 스크립트의 실제 흐름을 기준으로 다음 단계를 독립 실행·저장한다.
+1. Process every session chunk independently with HippoRAG's one-shot NER.
+2. Condition a second one-shot OpenIE call on the extracted named entities.
+3. Retain valid `(subject, predicate, object)` triples.
+4. Normalize every subject and object with case folding, punctuation removal,
+   and whitespace folding.
+5. Aggregate exact normalized phrases into document postings and retain phrases
+   observed in at least two distinct documents.
+6. At query time, select index rows with an LLM, expand their postings, and fill
+   unused slots from the native memory system's original top-k results.
 
-1. 각 세션을 다른 세션 및 기존 엔티티 ID와 독립적으로 OpenIE 추출한다.
-2. 이름·별칭 일치와 임베딩 cosine 근접 이웃으로 서로 다른 세션의 후보 쌍을 만든다.
-3. LLM이 모든 후보 쌍의 동일 엔티티 여부를 검증한다.
-4. 승인된 쌍의 connected component를 만든다.
-5. LLM이 각 클러스터를 최종 검증하고, 최소 두 원문 세션에 등장한 안정적인 엔티티만 역색인 행으로 만든다.
-6. 질문 시 LLM이 query와 entity key의 JOIN에 해당하는 엔티티 선택을 수행한다.
-7. 선택된 posting의 원문 세션을 먼저 넣고, 남은 자리만 해당 memory system의 원래 top-k 검색 결과로 채운다.
+Construction performs no semantic entity merge, embedding match, pairwise LLM
+identity verification, or connected-component clustering.
 
 ## 파일
 
-- `src/repeatmem.py`: 안전 코퍼스 생성, 엔티티 구축 5단계, 캐시, 역색인, query→entity 선택, 검색 결과 결합 및 검증
-- `src/run_longmemeval.py`: LongMemEval 준비부터 구축, 세 baseline 실행/가져오기, 보강, 답변, 평가까지의 단계별 CLI
-- `src/test_repeatmem.py`: 고정응답 재현, 원문 ID 매핑, 결합 정책, 저장·복원 및 세 baseline 경로 테스트
+- `src/methods/memconstruct/openie.py`: Active two-stage OpenIE and phrase index construction.
+- `src/methods/memconstruct/repeatmem.py`: Former constructor retained for legacy artifact compatibility.
+- `src/methods/meminference/repeatmem.py`: Index selection, posting expansion, and baseline merging.
+- `src/methods/common.py`: Shared schemas, serialization, and corpus/ID mapping.
+- `src/run_longmemeval.py`: Staged LongMemEval command-line harness.
+- `src/examples/run_live_example.py`: Small live API construction and inference example.
+- `data/repeatmem_live_example/input.json`: Short example adapted from LongMemEval case `5a4f22c0`.
 
 `MemoryData`는 읽고 실행할 뿐 수정하지 않는다. baseline은 각 구현의 adapter를 그대로 사용하는 `MemoryData/main.py`를 명시적인 subprocess로 실행한다. 공통 Vector RAG로 대체하지 않는다.
 
@@ -67,14 +76,15 @@ LongMemEval의 `session_segments`가 있으면 각 `neutral_source_id`를 `conta
   --artifact-root "$OUT/index-build" \
   --output-index "$OUT/repeatmem-index.json" \
   --extractor-model gpt-5-nano-2025-08-07 \
-  --verifier-model gpt-5-mini \
-  --embedding-model text-embedding-3-small \
+  --ner-max-completion-tokens 512 \
+  --triple-max-completion-tokens 2048 \
+  --minimum-distinct-documents 2 \
   --workers 4
 ```
 
-기본값은 원본 구현과 같은 이름·별칭 후보에 embedding 최근접 후보 4개와 cosine threshold 0.62를 더한다. 승인 confidence threshold는 0.75다. 모델, batch, threshold, token 제한은 `build-index --help`에서 모두 변경할 수 있다.
-
-`--force`가 없으면 요청 입력과 설정 hash가 같은 extraction, embedding, pair verification, finalization 산출물을 재사용한다. 응답 일부 누락이나 잘못된 ID는 빈 결과로 대체하지 않고 실패시킨다.
+Each chunk makes one NER call and one NER-conditioned triple call. Valid
+responses are cached by the complete request hash. Invalid schemas are retried
+and are not accepted as cache entries. Pass `--force` to make new OpenIE calls.
 
 ### 3. A-Mem, Mem0, LightMem baseline 실행
 
@@ -188,15 +198,12 @@ done
 
 `index-build/<question_id>/`에 다음을 저장한다.
 
-- `extraction_batches/`: 세션별 독립 OpenIE 요청·응답
-- `entity_cards.json`: deduplicate된 session-local card
-- `entity_embeddings.json`: embedding과 호출 trace
-- `candidate_pairs.json`: 이름·별칭/embedding 후보 쌍
-- `verification_batches/`, `identity_decisions.json`: 쌍별 동일성 판정
-- `verified_clusters.json`: 승인 edge와 connected component
-- `finalization_batches/`: 클러스터 최종 LLM 검증
-- `inverted_index.json`: 최소 두 세션 posting을 가진 최종 행
-- `build_report.json`: 수량, 설정, cache hit 및 단계 요약
+- `openie/ner/`: Per-chunk NER requests, responses, and traces.
+- `openie/triples/`: Per-chunk NER-conditioned triple requests, responses, and traces.
+- `openie_results.json`: Parsed NER entities and valid triples per chunk.
+- `phrase_occurrences.json`: Every normalized phrase and its retention decision.
+- `inverted_index.json`: Phrase rows retained by the distinct-document rule.
+- `build_report.json`: Counts and NER/triple cache hits.
 
 루트의 `construction_manifest.json`과 `repeatmem-index.json`은 안전 코퍼스 hash와 모델 설정을 보존한다. 원문과 모델 입출력이 산출물에 포함되므로 저장 위치의 접근 권한을 별도로 관리해야 한다.
 
@@ -216,9 +223,11 @@ opaque ID별 날짜 또는 user text가 다르면 변환을 거부한다. 이름
 
 ## 원본 구현과의 차이 및 제한
 
-- 핵심 구축 알고리즘, 후보 생성, LLM 쌍 검증, component 구성, 최종 검증, 최소 2세션 규칙과 retrieval 결합 순서는 유지했다. 후보 생성은 원본 함수와 고정 입력으로 직접 동치 테스트한다.
-- 구축 입력 경계를 코드 schema로 강제하고 원본 session ID도 opaque ID로 바꾼다. 원본의 느슨한 응답 파싱 대신 모든 요청 대상과 반환 ID를 완전 검증한다.
-- 파일명과 JSON 필드는 `session` 대신 `document`를 일관되게 사용하지만, 현재 LongMemEval에서는 최종 예산 단위가 원문 haystack session이다.
+- The active constructor adopts HippoRAG's two-stage NER-conditioned OpenIE prompt structure.
+- The phrase index after OpenIE is a RepeatMem rule: exact normalized subject/object aggregation with a two-document minimum.
+- The index represents repeated entity phrases; it does not claim full entity resolution across aliases or ambiguous names.
+- Construction input schemas exclude questions, answers, oracle IDs, assistant turns, and original session IDs.
+- The final retrieval budget unit in LongMemEval is one original haystack session.
 - baseline adapter를 다시 구현하지 않는다. MemoryData의 공개 CLI와 설정 복사본을 사용하고 native provenance를 필수로 검증한다. provenance가 없는 과거 결과는 가져오지 않는다.
 - A-Mem의 한 memory 결과가 여러 source ID를 가리키면 그 group을 원문 세션으로 펼친 뒤 deduplicate한다. 이 때문에 native memory 항목 수와 최종 원문 세션 수는 1:1이 아닐 수 있다.
 - API 오류, 인증 실패, 잘못된 JSON, 누락된 판정은 조용히 다른 검색이나 빈 선택으로 대체하지 않는다. 실패한 단계의 기존 정상 캐시는 다음 실행에서 재사용할 수 있다.
@@ -230,17 +239,43 @@ opaque ID별 날짜 또는 user text가 다르면 변환을 거부한다. 이름
 cd /mnt/disk1/shan/RepeatMem
 /mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python -m unittest discover -s src -v
 /mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python -m py_compile \
-  src/repeatmem.py src/run_longmemeval.py src/test_repeatmem.py
+  src/run_longmemeval.py src/examples/run_live_example.py \
+  src/methods/common.py src/methods/memconstruct/openie.py \
+  src/methods/meminference/repeatmem.py
 ```
 
-테스트는 session-local 추출→후보→동일성→cluster→최종 index의 고정응답 재현, 원본 candidate 함수와의 동치, cache 저장·복원, query JOIN, 세 baseline provenance 형식, 세그먼트→원문 매핑, RepeatMem 우선/중복 제거/예산/시간순 정렬, 빈 선택 fallback, 알 수 없는 ID 거부, 답변 prompt의 원문 제한을 확인한다. 고정응답 테스트 통과를 live API 품질 검증으로 간주하지 않는다.
+Unit tests cover two-stage OpenIE, exact phrase normalization and aggregation,
+cache reuse, query selection, all baseline provenance formats, ID mapping,
+budgeted merge order, fallback behavior, and raw-session-only answer prompts.
+The separate live example below uses actual model responses rather than fixtures.
 
-## Bash 스크립트 실행
+## Live API example
+
+The default example is adapted from LongMemEval knowledge-update case
+`5a4f22c0`. It contains two relevant user utterances and one distractor user
+utterance from that case. Original session IDs, assistant utterances, oracle
+labels, and the reference answer are excluded. The demonstration baseline is a
+manual ranking that misses the updated company document.
+
+The run bypasses OpenIE caches by default, so NER, triple extraction, and query
+selection all use live model responses. It does not use scripted model outputs.
 
 ```bash
 cd /mnt/disk1/shan/RepeatMem
-# OPENAI_API_KEY를 환경변수로 설정한 뒤 실행
+export OPENAI_API_KEY='...'
+./bash/run_live_example.sh
+```
+
+The input is `data/repeatmem_live_example/input.json`. Inspect the full model
+outputs, index rows, selected rows, and merged documents under
+`artifacts/longmemeval_openie_example/`. Set `USE_CACHE=1` to reuse validated
+OpenIE responses after the first live run.
+
+## Full LongMemEval harness
+
+```bash
+cd /mnt/disk1/shan/RepeatMem
+export OPENAI_API_KEY='...'
 ./bash/run_longmemeval.sh
-# 전체 데이터 + 세 baseline
 LIMIT=0 BASELINES="a_mem mem0 lightmem" ./bash/run_longmemeval.sh
 ```

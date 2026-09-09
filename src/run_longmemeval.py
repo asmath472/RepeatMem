@@ -20,14 +20,8 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from repeatmem import (
-    BuildConfig,
-    RepeatIndex,
-    RepeatIndexBuilder,
+from methods.common import (
     atomic_write_json,
-    build_index_payload,
-    compose_retrieval,
-    convert_legacy_index,
     dedupe,
     file_hash,
     load_json,
@@ -36,6 +30,16 @@ from repeatmem import (
     stable_hash,
     validate_mapping,
     validate_safe_corpus,
+)
+from methods.memconstruct import (
+    BuildConfig,
+    RepeatIndexBuilder,
+    build_index_payload,
+    convert_legacy_index,
+)
+from methods.meminference import (
+    RepeatIndex,
+    compose_retrieval,
     validate_selected_entity_ids,
 )
 
@@ -340,20 +344,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 def build_config(args: argparse.Namespace) -> BuildConfig:
     return BuildConfig(
         extractor_model=args.extractor_model,
-        verifier_model=args.verifier_model,
-        embedding_model=args.embedding_model,
         extractor_reasoning_effort=args.extractor_reasoning_effort,
-        verifier_reasoning_effort=args.verifier_reasoning_effort,
         max_session_chars=args.max_session_chars,
-        extraction_items_per_call=args.extraction_items_per_call,
-        extraction_call_char_budget=args.extraction_call_char_budget,
-        candidate_neighbors=args.candidate_neighbors,
-        candidate_cosine_threshold=args.candidate_cosine_threshold,
-        verification_pairs_per_call=args.verification_pairs_per_call,
-        same_entity_confidence=args.same_entity_confidence,
-        clusters_per_finalization_call=args.clusters_per_finalization_call,
-        max_completion_tokens=args.max_completion_tokens,
-        embedding_batch_size=args.embedding_batch_size,
+        ner_max_completion_tokens=args.ner_max_completion_tokens,
+        triple_max_completion_tokens=args.triple_max_completion_tokens,
+        response_validation_retries=args.response_validation_retries,
+        minimum_distinct_documents=args.minimum_distinct_documents,
         workers=args.workers,
     )
 
@@ -373,8 +369,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         rows_by_corpus[corpus_id] = rows
         reports.append(report)
         print(
-            f"[constructed] {corpus_id}: {report['entity_card_count']} cards -> "
-            f"{report['entity_row_count']} entities",
+            f"[constructed] {corpus_id}: {report['triple_count']} triples, "
+            f"{report['normalized_phrase_count']} normalized phrases -> "
+            f"{report['entity_row_count']} repeated phrase rows",
             flush=True,
         )
     payload = build_index_payload(
@@ -1151,19 +1148,11 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--output-index", type=Path, required=True)
     build.add_argument("--extractor-model", default="gpt-5-nano-2025-08-07")
     build.add_argument("--extractor-reasoning-effort", default="minimal")
-    build.add_argument("--verifier-model", default="gpt-5-mini")
-    build.add_argument("--verifier-reasoning-effort", default="medium")
-    build.add_argument("--embedding-model", default="text-embedding-3-small")
-    build.add_argument("--embedding-batch-size", type=int, default=64)
     build.add_argument("--max-session-chars", type=int, default=12000)
-    build.add_argument("--extraction-items-per-call", type=int, default=4)
-    build.add_argument("--extraction-call-char-budget", type=int, default=36000)
-    build.add_argument("--candidate-neighbors", type=int, default=4)
-    build.add_argument("--candidate-cosine-threshold", type=float, default=0.62)
-    build.add_argument("--verification-pairs-per-call", type=int, default=16)
-    build.add_argument("--same-entity-confidence", type=float, default=0.75)
-    build.add_argument("--clusters-per-finalization-call", type=int, default=8)
-    build.add_argument("--max-completion-tokens", type=int, default=5000)
+    build.add_argument("--ner-max-completion-tokens", type=int, default=512)
+    build.add_argument("--triple-max-completion-tokens", type=int, default=2048)
+    build.add_argument("--response-validation-retries", type=int, default=2)
+    build.add_argument("--minimum-distinct-documents", type=int, default=2)
     build.add_argument("--workers", type=int, default=4)
     build.add_argument("--force", action="store_true")
     add_model_connection(build)

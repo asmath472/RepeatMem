@@ -11,17 +11,22 @@ import unittest
 from argparse import Namespace
 from pathlib import Path
 
-from repeatmem import (
-    BuildConfig,
-    RepeatIndex,
-    RepeatIndexBuilder,
-    build_index_payload,
-    candidate_pairs,
-    compose_retrieval,
+from methods.common import (
     prepare_longmemeval,
     stable_hash,
     validate_mapping,
     validate_safe_corpus,
+)
+# Keep regression coverage for importing former construction artifacts.
+from methods.memconstruct.repeatmem import (
+    BuildConfig,
+    RepeatIndexBuilder,
+    build_index_payload,
+    candidate_pairs,
+)
+from methods.meminference import (
+    RepeatIndex,
+    compose_retrieval,
 )
 from run_longmemeval import (
     answer_messages,

@@ -1,29 +1,29 @@
-"""RepeatMem construction and retrieval primitives.
+"""Build RepeatMem entity-to-document indexes from construction-safe sessions.
 
-The construction path intentionally has no query, answer, or oracle arguments:
-session-local OpenIE -> embedding/name candidates -> LLM identity verification
--> connected components -> LLM cluster finalization -> entity/document index.
-
-Retrieval prioritizes selected entity postings, fills the remaining document
-budget from the baseline original top-k, and sorts sessions chronologically.
-"""
+Extract session-local cards, generate candidate pairs, verify entity identity,
+finalize clusters, and persist index artifacts. Queries are not construction inputs."""
 
 from __future__ import annotations
 
-import hashlib
 import json
-import math
-import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Protocol, Sequence
+from typing import Any, Callable, Sequence
 
-
-SCHEMA_VERSION = "repeatmem.v2"
-SAFE_CORPUS_VERSION = "repeatmem.safe-corpus.v1"
-MAPPING_VERSION = "repeatmem.longmemeval-mapping.v1"
+from ..common import (
+    SCHEMA_VERSION,
+    ModelClient,
+    dedupe,
+    normalize_name,
+    stable_hash,
+    atomic_write_json,
+    load_json,
+    normalize_vector,
+    cosine_similarity,
+    validate_safe_corpus,
+)
 
 EXTRACTION_SYSTEM = """You extract compact entity cards from independent conversation sessions.
 Use only the supplied user utterances. Extract named people, organizations, places, products,
@@ -32,336 +32,18 @@ recurring activities that could plausibly recur in another session. Never merge 
 different session IDs in this stage. Exclude the generic user, assistant, broad topics, and
 generic unnamed roles. Preserve identity-bearing details. Return valid JSON only."""
 
+
 VERIFICATION_SYSTEM = """You verify whether two compact cards refer to the same specific entity
 or the same stable user-centered recurring activity. Exact name overlap is not sufficient when
 roles, ownership, or object identity differ. Different surface forms may match when identity
 evidence is strong. Broad topical similarity is not a match. Return valid JSON only."""
+
 
 FINALIZATION_SYSTEM = """You convert verified cross-session entity clusters into conservative
 RepeatMem rows. Include only clusters representing one stable entity or one narrowly defined
 user-centered recurring activity across at least two sessions. Exclude broad topic clusters,
 ambiguous same-name people, and unrelated objects sharing only a brand. Use only supplied cards.
 Return valid JSON only."""
-
-SELECTION_SYSTEM = """You select RepeatMem entity rows for a query. Select a row only when its
-specific entity, alias, explicit coreference, or stable recurring activity is directly needed.
-Broad topical similarity is not enough. Use only supplied entity IDs and return valid JSON."""
-
-
-class ModelClient(Protocol):
-    def chat_json(
-        self,
-        *,
-        stage: str,
-        model: str,
-        messages: list[dict[str, str]],
-        max_completion_tokens: int,
-        reasoning_effort: str | None,
-    ) -> tuple[dict[str, Any], dict[str, Any]]: ...
-
-    def embed(
-        self,
-        texts: Sequence[str],
-        *,
-        model: str,
-        batch_size: int,
-    ) -> tuple[list[list[float]], list[dict[str, Any]]]: ...
-
-
-def dedupe(values: Iterable[Any]) -> list[str]:
-    seen: set[str] = set()
-    output: list[str] = []
-    for value in values:
-        item = str(value or "").strip()
-        if item and item not in seen:
-            seen.add(item)
-            output.append(item)
-    return output
-
-
-def normalize_name(value: Any) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
-
-
-def stable_hash(value: Any) -> str:
-    encoded = json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def file_hash(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def atomic_write_json(path: str | Path, payload: Any) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    os.replace(temporary, target)
-
-
-def load_json(path: str | Path) -> Any:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
-def normalize_vector(vector: Sequence[float]) -> list[float]:
-    values = [float(value) for value in vector]
-    norm = math.sqrt(sum(value * value for value in values))
-    return values if norm == 0 else [value / norm for value in values]
-
-
-def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
-    if len(left) != len(right):
-        raise ValueError(f"Embedding dimensions differ: {len(left)} != {len(right)}")
-    return sum(float(a) * float(b) for a, b in zip(left, right))
-
-
-def render_session(session_id: str, date: str, turns: Sequence[dict[str, Any]]) -> str:
-    lines = [f"Session {session_id} ({date})"]
-    for turn in turns:
-        if not isinstance(turn, dict):
-            continue
-        text = str(turn.get("content") or "").strip()
-        if text:
-            lines.append(f"{str(turn.get('role') or 'unknown').title()}: {text}")
-    return "\n".join(lines)
-
-
-def retrieval_source_ids(
-    entry: dict[str, Any], session_id: str, turn_count: int
-) -> list[str]:
-    """Return native retriever provenance IDs for one raw LongMemEval session."""
-    segments = [
-        segment
-        for segment in (entry.get("session_segments") or [])
-        if str(segment.get("container_session_id") or "") == session_id
-    ]
-    if not segments:
-        return [session_id]
-    segments.sort(key=lambda segment: int(segment.get("turn_start", -1)))
-    source_ids: list[str] = []
-    cursor = 0
-    for segment in segments:
-        start = segment.get("turn_start")
-        end = segment.get("turn_end")
-        if (
-            not isinstance(start, int)
-            or not isinstance(end, int)
-            or start != cursor
-            or start > end
-            or end > turn_count
-        ):
-            raise ValueError(
-                f"Invalid session segment for {entry.get('question_id')}/{session_id}: "
-                f"start={start}, end={end}, cursor={cursor}, turns={turn_count}"
-            )
-        source_id = str(segment.get("neutral_source_id") or session_id).strip()
-        if not source_id or source_id in source_ids:
-            raise ValueError(
-                f"Missing/duplicate retrieval source ID for "
-                f"{entry.get('question_id')}/{session_id}"
-            )
-        source_ids.append(source_id)
-        cursor = end
-    if cursor != turn_count:
-        raise ValueError(
-            f"Session segments do not cover {entry.get('question_id')}/{session_id}: "
-            f"covered={cursor}, turns={turn_count}"
-        )
-    return source_ids
-
-
-def prepare_longmemeval(
-    entries: Sequence[dict[str, Any]], *, dataset_sha256: str
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Split an evaluation dataset into a construction-safe corpus and an ID map."""
-    corpora: dict[str, list[dict[str, Any]]] = {}
-    mappings: dict[str, dict[str, Any]] = {}
-    for entry in entries:
-        corpus_id = str(entry.get("question_id") or "").strip()
-        if not corpus_id or corpus_id in corpora:
-            raise ValueError(f"Missing or duplicate question_id: {corpus_id!r}")
-        sessions = entry.get("haystack_sessions") or []
-        session_ids = entry.get("haystack_session_ids") or []
-        dates = entry.get("haystack_dates") or []
-        if not (len(sessions) == len(session_ids) == len(dates)):
-            raise ValueError(f"LongMemEval session field length mismatch: {corpus_id}")
-        safe_documents: list[dict[str, Any]] = []
-        mapped_documents: list[dict[str, Any]] = []
-        seen_original: set[str] = set()
-        for index, (turns, original_id, date) in enumerate(
-            zip(sessions, session_ids, dates)
-        ):
-            opaque_id = f"S{index + 1:04d}"
-            original_id = str(original_id)
-            date = str(date)
-            if not original_id or original_id in seen_original:
-                raise ValueError(f"Missing/duplicate session ID in {corpus_id}")
-            seen_original.add(original_id)
-            user_utterances = [
-                str(turn.get("content") or "")
-                for turn in (turns or [])
-                if isinstance(turn, dict)
-                and str(turn.get("role") or "").casefold() == "user"
-            ]
-            safe_document = {
-                "document_id": opaque_id,
-                "date": date,
-                "user_utterances": user_utterances,
-            }
-            safe_documents.append(safe_document)
-            mapped_documents.append(
-                {
-                    "document_id": opaque_id,
-                    "original_session_id": original_id,
-                    "retrieval_source_ids": retrieval_source_ids(
-                        entry, original_id, len(turns or [])
-                    ),
-                    "index": index,
-                    "date": date,
-                    "construction_sha256": stable_hash(safe_document),
-                    "document_text_sha256": stable_hash(
-                        render_session(original_id, date, turns or [])
-                    ),
-                }
-            )
-        corpora[corpus_id] = safe_documents
-        mappings[corpus_id] = {"documents": mapped_documents}
-    safe = {
-        "schema_version": SAFE_CORPUS_VERSION,
-        "construction_policy": {
-            "allowed_document_fields": [
-                "document_id",
-                "date",
-                "user_utterances",
-            ],
-            "query_answer_oracle_available": False,
-            "assistant_utterances_available": False,
-            "original_session_ids_available": False,
-        },
-        "corpora": corpora,
-    }
-    mapping = {
-        "schema_version": MAPPING_VERSION,
-        "dataset_sha256": dataset_sha256,
-        "safe_corpus_sha256": stable_hash(safe),
-        "corpora": mappings,
-    }
-    validate_mapping(
-        mapping,
-        safe_corpus=safe,
-        entries=entries,
-        dataset_sha256=dataset_sha256,
-    )
-    return safe, mapping
-
-
-def validate_safe_corpus(payload: Any) -> dict[str, list[dict[str, Any]]]:
-    if not isinstance(payload, dict) or set(payload) != {
-        "schema_version",
-        "construction_policy",
-        "corpora",
-    }:
-        raise ValueError("Safe corpus has unexpected top-level fields")
-    if payload.get("schema_version") != SAFE_CORPUS_VERSION:
-        raise ValueError("Unsupported safe-corpus schema")
-    corpora = payload.get("corpora")
-    if not isinstance(corpora, dict) or not corpora:
-        raise ValueError("Safe corpus must contain non-empty corpora")
-    for corpus_id, documents in corpora.items():
-        if not str(corpus_id).strip() or not isinstance(documents, list):
-            raise ValueError("Invalid corpus entry")
-        seen: set[str] = set()
-        for index, document in enumerate(documents):
-            if not isinstance(document, dict) or set(document) != {
-                "document_id",
-                "date",
-                "user_utterances",
-            }:
-                raise ValueError(f"Unsafe document fields: {corpus_id}/{index}")
-            expected = f"S{index + 1:04d}"
-            if str(document.get("document_id")) != expected or expected in seen:
-                raise ValueError(f"Opaque document ordering mismatch: {corpus_id}")
-            seen.add(expected)
-            utterances = document.get("user_utterances")
-            if not isinstance(utterances, list) or not all(
-                isinstance(value, str) for value in utterances
-            ):
-                raise ValueError(f"Invalid user utterances: {corpus_id}/{expected}")
-    return corpora
-
-
-def validate_mapping(
-    mapping: Any,
-    *,
-    safe_corpus: dict[str, Any],
-    entries: Sequence[dict[str, Any]] | None = None,
-    dataset_sha256: str | None = None,
-) -> dict[str, dict[str, Any]]:
-    if not isinstance(mapping, dict) or mapping.get("schema_version") != MAPPING_VERSION:
-        raise ValueError("Unsupported mapping schema")
-    if mapping.get("safe_corpus_sha256") != stable_hash(safe_corpus):
-        raise ValueError("Mapping does not belong to this safe corpus")
-    if dataset_sha256 and mapping.get("dataset_sha256") != dataset_sha256:
-        raise ValueError("Mapping dataset hash mismatch")
-    corpora = validate_safe_corpus(safe_corpus)
-    mapped = mapping.get("corpora")
-    if not isinstance(mapped, dict) or set(mapped) != set(corpora):
-        raise ValueError("Mapping/safe-corpus IDs differ")
-    for corpus_id, safe_documents in corpora.items():
-        rows = (mapped.get(corpus_id) or {}).get("documents")
-        if not isinstance(rows, list) or len(rows) != len(safe_documents):
-            raise ValueError(f"Mapping document count mismatch: {corpus_id}")
-        seen_source_ids: set[str] = set()
-        for index, (safe_document, row) in enumerate(zip(safe_documents, rows)):
-            source_ids = row.get("retrieval_source_ids") if isinstance(row, dict) else None
-            if (
-                not isinstance(row, dict)
-                or row.get("document_id") != safe_document["document_id"]
-                or row.get("index") != index
-                or row.get("date") != safe_document["date"]
-                or row.get("construction_sha256") != stable_hash(safe_document)
-                or not isinstance(source_ids, list)
-                or not source_ids
-                or any(not isinstance(value, str) or not value for value in source_ids)
-                or len(set(source_ids)) != len(source_ids)
-                or set(source_ids) & seen_source_ids
-            ):
-                raise ValueError(f"Invalid document mapping: {corpus_id}/{index}")
-            seen_source_ids.update(source_ids)
-    if entries is not None:
-        by_id = {str(row.get("question_id")): row for row in entries}
-        if set(by_id) != set(corpora):
-            raise ValueError("Dataset/mapping corpus IDs differ")
-        for corpus_id, block in mapped.items():
-            entry = by_id[corpus_id]
-            sessions = entry.get("haystack_sessions") or []
-            ids = entry.get("haystack_session_ids") or []
-            dates = entry.get("haystack_dates") or []
-            rows = block["documents"]
-            if not (len(rows) == len(sessions) == len(ids) == len(dates)):
-                raise ValueError(f"Dataset mapping count mismatch: {corpus_id}")
-            for index, row in enumerate(rows):
-                text = render_session(str(ids[index]), str(dates[index]), sessions[index])
-                expected_source_ids = retrieval_source_ids(
-                    entry, str(ids[index]), len(sessions[index] or [])
-                )
-                if (
-                    row["original_session_id"] != str(ids[index])
-                    or row["date"] != str(dates[index])
-                    or row["document_text_sha256"] != stable_hash(text)
-                    or row["retrieval_source_ids"] != expected_source_ids
-                ):
-                    raise ValueError(f"Dataset mapping content mismatch: {corpus_id}/{index}")
-    return mapped
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -768,111 +450,6 @@ def parse_finalization_response(
     return rows
 
 
-def selection_messages(rows: Sequence[dict[str, Any]], query: str) -> list[dict[str, str]]:
-    compact = [
-        {
-            "entity_id": row["entity_id"],
-            "canonical_entity": row["canonical_entity"],
-            "entity_type": row["entity_type"],
-            "aliases": row.get("aliases") or [],
-            "description": row["description"],
-            "occurrence_mentions": [
-                occurrence["mention"] for occurrence in row.get("postings") or []
-            ],
-        }
-        for row in rows
-    ]
-    prompt = f"""Select every RepeatMem row directly relevant to the query.
-- Require the same entity, a listed alias, explicit coreference, or the same stable activity.
-- Do not select broad topical overlap and do not invent IDs.
-- Return an empty list when no entity applies.
-
-RepeatMem rows:
-{json.dumps(compact, ensure_ascii=False)}
-
-Query:
-{query}
-
-Return JSON:
-{{"related_entity_ids":["R0001"]}}"""
-    return [
-        {"role": "system", "content": SELECTION_SYSTEM},
-        {"role": "user", "content": prompt},
-    ]
-
-
-def validate_selected_entity_ids(
-    response: Any, rows: Sequence[dict[str, Any]]
-) -> list[str]:
-    if not isinstance(response, dict) or not isinstance(
-        response.get("related_entity_ids"), list
-    ):
-        raise ValueError("Selector response must contain related_entity_ids[]")
-    valid = {row["entity_id"] for row in rows}
-    selected = dedupe(response["related_entity_ids"])
-    unknown = set(selected) - valid
-    if unknown:
-        raise ValueError(f"Selector returned unknown entity IDs: {sorted(unknown)}")
-    return selected
-
-
-def compose_retrieval(
-    *,
-    rows: Sequence[dict[str, Any]],
-    selected_entity_ids: Sequence[str],
-    opaque_to_original: dict[str, str],
-    document_order: dict[str, int],
-    baseline_ranked_ids: Sequence[str],
-    top_k: int,
-) -> tuple[list[str], dict[str, Any]]:
-    """RepeatMem first, baseline's original top-k only, then chronological sort."""
-    if top_k <= 0:
-        raise ValueError("top_k must be positive")
-    known_original = set(document_order)
-    if set(opaque_to_original.values()) != known_original:
-        raise ValueError("Opaque/original mapping does not cover document order exactly")
-    baseline = dedupe(baseline_ranked_ids)[:top_k]
-    unknown_baseline = set(baseline) - known_original
-    if unknown_baseline:
-        raise ValueError(f"Unknown baseline document IDs: {sorted(unknown_baseline)}")
-    valid_entities = {row["entity_id"] for row in rows}
-    selected = dedupe(selected_entity_ids)
-    if set(selected) - valid_entities:
-        raise ValueError("Selected entity not present in index")
-    selected_set = set(selected)
-    linked_opaque = dedupe(
-        posting["document_id"]
-        for row in rows
-        if row["entity_id"] in selected_set
-        for posting in row.get("postings") or []
-    )
-    unknown_opaque = set(linked_opaque) - set(opaque_to_original)
-    if unknown_opaque:
-        raise ValueError(f"Index postings missing from mapping: {sorted(unknown_opaque)}")
-    linked = dedupe(opaque_to_original[value] for value in linked_opaque)
-    memory_within_budget = linked[:top_k]
-    memory_set = set(memory_within_budget)
-    baseline_fill = [
-        document_id for document_id in baseline if document_id not in memory_set
-    ][: max(0, top_k - len(memory_within_budget))]
-    budgeted = dedupe([*memory_within_budget, *baseline_fill])
-    final_ids = sorted(budgeted, key=document_order.__getitem__)
-    return final_ids, {
-        "retrieval_strategy": "repeatmem_priority_baseline_top_k_only_v1",
-        "retrieval_budget": top_k,
-        "selected_entity_ids": selected,
-        "repeatmem_linked_opaque_document_ids": linked_opaque,
-        "repeatmem_linked_document_ids": linked,
-        "repeatmem_document_ids_within_budget": memory_within_budget,
-        "repeatmem_document_ids_excluded_by_budget": linked[top_k:],
-        "raw_baseline_top_k_ranked_document_ids": baseline,
-        "baseline_fill_ranked_document_ids": baseline_fill,
-        "final_chronological_document_ids": final_ids,
-        "baseline_rank_below_top_k_used": False,
-        "entity_values_in_answer_prompt": False,
-    }
-
-
 @dataclass(frozen=True)
 class BuildConfig:
     extractor_model: str
@@ -1134,81 +711,6 @@ class RepeatIndexBuilder:
         return rows, report
 
 
-class RepeatIndex:
-    def __init__(self, payload: dict[str, Any]) -> None:
-        if payload.get("schema_version") != SCHEMA_VERSION:
-            raise ValueError("Unsupported RepeatMem index schema")
-        corpora = payload.get("corpora")
-        if not isinstance(corpora, dict):
-            raise ValueError("Index corpora must be an object")
-        for corpus_id, block in corpora.items():
-            entities = (block or {}).get("entities")
-            document_ids = (block or {}).get("document_ids")
-            if not isinstance(entities, list) or not isinstance(document_ids, list):
-                raise ValueError(f"Invalid index corpus: {corpus_id}")
-            valid_documents = set(document_ids)
-            entity_ids: set[str] = set()
-            for row in entities:
-                entity_id = str(row.get("entity_id") or "")
-                postings = row.get("postings") or []
-                posting_ids = [str(item.get("document_id") or "") for item in postings]
-                if (
-                    not entity_id
-                    or entity_id in entity_ids
-                    or len(set(posting_ids)) < 2
-                    or set(posting_ids) - valid_documents
-                ):
-                    raise ValueError(f"Invalid index row: {corpus_id}/{entity_id}")
-                entity_ids.add(entity_id)
-        self.payload = payload
-        self.corpora = corpora
-
-    @classmethod
-    def load(cls, path: str | Path) -> "RepeatIndex":
-        return cls(load_json(path))
-
-    def rows(self, corpus_id: str) -> list[dict[str, Any]]:
-        if corpus_id not in self.corpora:
-            raise KeyError(f"Corpus missing from RepeatMem index: {corpus_id}")
-        return [dict(row) for row in self.corpora[corpus_id]["entities"]]
-
-    def select(
-        self,
-        *,
-        corpus_id: str,
-        query: str,
-        client: ModelClient,
-        model: str,
-        reasoning_effort: str | None,
-        max_completion_tokens: int,
-    ) -> tuple[list[str], dict[str, Any]]:
-        rows = self.rows(corpus_id)
-        if not rows:
-            return [], {
-                "stage": "repeatmem_query_entity_selection",
-                "selector_called": False,
-                "reason": "No eligible entity rows",
-                "response": {"related_entity_ids": []},
-            }
-        messages = selection_messages(rows, query)
-        response, trace = client.chat_json(
-            stage="repeatmem_query_entity_selection",
-            model=model,
-            messages=messages,
-            max_completion_tokens=max_completion_tokens,
-            reasoning_effort=reasoning_effort,
-        )
-        selected = validate_selected_entity_ids(response, rows)
-        return selected, {
-            "stage": "repeatmem_query_entity_selection",
-            "selector_called": True,
-            "messages": messages,
-            "response": response,
-            "selected_entity_ids": selected,
-            "model_trace": trace,
-        }
-
-
 def build_index_payload(
     *,
     safe_corpus: dict[str, Any],
@@ -1334,5 +836,8 @@ def convert_legacy_index(
         "models": legacy.get("builder_models") or {},
         "corpora": converted,
     }
+    # Validate imported artifacts with the same reader used during inference.
+    from ..meminference import RepeatIndex
+
     RepeatIndex(payload)
     return payload
