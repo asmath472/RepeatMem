@@ -23,11 +23,12 @@ RM_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 RM_PY="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
 MD_ROOT="${MD_ROOT:-/mnt/disk1/shan/AgentMemory/MemoryData}"
 DATA="${DATA:-/mnt/disk1/shan/AgentMemoryBench/LongMemEval/data/longmemeval_s_cleaned.json}"
+BASELINE_INDEX_MANIFEST="${BASELINE_INDEX_MANIFEST:-$RM_ROOT/artifacts/baseline_indexes/longmemeval_s/manifest.json}"
 
 LIMIT="${LIMIT:-3}"                 # Number of questions; 0 selects the full dataset
 BASELINES="${BASELINES:-mem0}"       # Space-separated choices: a_mem, mem0, lightmem
 TOP_K="${TOP_K:-10}"               # Maximum raw sessions per answer
-WORKERS="${WORKERS:-4}"             # Number of index construction workers
+WORKERS="${WORKERS:-4}"             # RepeatMem build and baseline inference workers
 
 EXTRACTOR_MODEL="${EXTRACTOR_MODEL:-gpt-5-nano-2025-08-07}"
 SELECTOR_MODEL="${SELECTOR_MODEL:-gpt-5-nano-2025-08-07}"
@@ -46,6 +47,7 @@ fi
 [[ -x "$RM_PY" ]] || { echo "Python executable is missing or not executable: $RM_PY" >&2; exit 1; }
 [[ -f "$DATA" ]] || { echo "Dataset file not found: $DATA" >&2; exit 1; }
 [[ -f "$MD_ROOT/main.py" ]] || { echo "MemoryData main.py not found: $MD_ROOT" >&2; exit 1; }
+[[ -f "$BASELINE_INDEX_MANIFEST" ]] || { echo "Baseline index manifest not found: $BASELINE_INDEX_MANIFEST" >&2; exit 1; }
 
 read -r -a baseline_list <<< "$BASELINES"
 [[ ${#baseline_list[@]} -gt 0 ]] || { echo 'Specify at least one baseline.' >&2; exit 1; }
@@ -86,12 +88,24 @@ printf '\n[1/6] Prepare data\n'
 
 # ── 4. Build the RepeatMem index shared across baselines ────────────────
 printf '\n[2/6] Build the RepeatMem index\n'
+repeatmem_build_started=$SECONDS
+repeatmem_build_status=0
 "$RM_PY" "$RUNNER" build-index \
   --safe-corpus "$SAFE_CORPUS" \
   --artifact-root "$OUT/index-build" \
   --output-index "$INDEX" \
   --extractor-model "$EXTRACTOR_MODEL" \
-  --workers "$WORKERS"
+  --workers "$WORKERS" || repeatmem_build_status=$?
+repeatmem_build_seconds=$((SECONDS - repeatmem_build_started))
+printf '[2/6] RepeatMem build wall time: %02d:%02d:%02d (%d seconds)\n' \
+  "$((repeatmem_build_seconds / 3600))" \
+  "$(((repeatmem_build_seconds % 3600) / 60))" \
+  "$((repeatmem_build_seconds % 60))" \
+  "$repeatmem_build_seconds"
+if ((repeatmem_build_status != 0)); then
+  echo "RepeatMem build failed with status $repeatmem_build_status." >&2
+  exit "$repeatmem_build_status"
+fi
 
 # ── 5. Run retrieval, answer generation, and evaluation for each baseline ───────────────
 for baseline in "${baseline_list[@]}"; do
@@ -105,6 +119,8 @@ for baseline in "${baseline_list[@]}"; do
     --memorydata-root "$MD_ROOT" \
     --python "$RM_PY" \
     --top-k "$TOP_K" \
+    --workers "$WORKERS" \
+    --index-manifest "$BASELINE_INDEX_MANIFEST" \
     --output-root "$OUT/baseline/$baseline"
 
   # Prioritize RepeatMem sessions, then fill remaining slots from baseline results.

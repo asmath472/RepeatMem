@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 import re
 import statistics
 import subprocess
 import sys
 import time
+import traceback
+from multiprocessing.connection import wait as wait_for_connections
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -51,6 +54,7 @@ DEFAULT_MEMORYDATA = Path("/mnt/disk1/shan/AgentMemory/MemoryData")
 DEFAULT_PYTHON = Path("/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python")
 BASELINES = ("a_mem", "mem0", "lightmem")
 BASELINE_AGENT_MARKERS = {"a_mem": "a_mem", "mem0": "mem0", "lightmem": "lightmem"}
+_BASELINE_INFERENCE_WORKER_STATE: dict[str, Any] = {}
 ANSWER_SYSTEM = """You answer questions using only the retrieved conversation sessions.
 Integrate evidence across sessions, preserve entity identity and conditions, compare dates when
 needed, and deduplicate repeated facts. If the retrieved sessions are insufficient, say so
@@ -148,24 +152,36 @@ class OpenAIClient:
         request: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "max_completion_tokens": max_completion_tokens,
         }
         if reasoning_effort:
             request["reasoning_effort"] = reasoning_effort
         if json_mode:
             request["response_format"] = {"type": "json_object"}
         last_error: Exception | None = None
+        prior_errors: list[str] = []
+        current_max_completion_tokens = max_completion_tokens
+        retry_cap = max(max_completion_tokens, 32768)
         for attempt in range(self.retries + 1):
+            attempt_request = {
+                **request,
+                "max_completion_tokens": current_max_completion_tokens,
+            }
             started = time.time()
             try:
-                response = self.client.chat.completions.create(**request)
+                response = self.client.chat.completions.create(**attempt_request)
                 text = self._message_text(response)
+                choices = getattr(response, "choices", None) or []
+                choice = choices[0] if choices else None
+                message = getattr(choice, "message", None)
+                finish_reason = getattr(choice, "finish_reason", None)
+                refusal = getattr(message, "refusal", None)
                 trace = {
                     "stage": stage,
                     "model": model,
                     "messages": messages,
-                    "request_sha256": stable_hash(request),
-                    "max_completion_tokens": max_completion_tokens,
+                    "request_sha256": stable_hash(attempt_request),
+                    "requested_max_completion_tokens": max_completion_tokens,
+                    "max_completion_tokens": current_max_completion_tokens,
                     "reasoning_effort": reasoning_effort,
                     "json_mode": json_mode,
                     "response": text,
@@ -173,13 +189,27 @@ class OpenAIClient:
                     "usage": self._usage(response),
                     "latency_seconds": time.time() - started,
                     "attempt": attempt + 1,
+                    "finish_reason": finish_reason,
+                    "prior_errors": list(prior_errors),
                 }
                 if not text:
-                    raise ValueError("Model returned an empty response")
+                    usage = trace["usage"]
+                    raise ValueError(
+                        "Model returned an empty response "
+                        f"(finish_reason={finish_reason!r}, refusal={refusal!r}, "
+                        f"completion_tokens={usage.get('completion_tokens')!r}, "
+                        f"reasoning_tokens={usage.get('reasoning_tokens')!r}, "
+                        f"max_completion_tokens={current_max_completion_tokens})"
+                    )
                 return text, trace
             except Exception as exc:
                 last_error = exc
+                prior_errors.append(str(exc))
                 if attempt < self.retries:
+                    if "Model returned an empty response" in str(exc):
+                        current_max_completion_tokens = min(
+                            current_max_completion_tokens * 2, retry_cap
+                        )
                     time.sleep(min(2**attempt, 8))
         assert last_error is not None
         raise last_error
@@ -224,7 +254,7 @@ def require_client(args: argparse.Namespace) -> OpenAIClient:
     key = str(os.environ.get(args.api_key_env) or "").strip()
     if not key:
         raise SystemExit(f"{args.api_key_env} is not set")
-    return OpenAIClient(api_key=key, base_url=args.base_url, retries=args.retries)
+    return OpenAIClient(api_key=key, base_url=args.base_url, retries=2)
 
 
 def load_dataset(path: Path) -> list[dict[str, Any]]:
@@ -348,13 +378,14 @@ def build_config(args: argparse.Namespace) -> BuildConfig:
         max_session_chars=args.max_session_chars,
         ner_max_completion_tokens=args.ner_max_completion_tokens,
         triple_max_completion_tokens=args.triple_max_completion_tokens,
-        response_validation_retries=args.response_validation_retries,
         minimum_distinct_documents=args.minimum_distinct_documents,
         workers=args.workers,
     )
 
 
 def cmd_build(args: argparse.Namespace) -> int:
+    construction_started_at = utc_now()
+    construction_started = time.monotonic()
     safe = load_json(args.safe_corpus)
     corpora = validate_safe_corpus(safe)
     client = require_client(args)
@@ -368,18 +399,25 @@ def cmd_build(args: argparse.Namespace) -> int:
         rows, report = builder.build_corpus(corpus_id, documents)
         rows_by_corpus[corpus_id] = rows
         reports.append(report)
+        skipped = report.get("skipped_context_count", 0)
+        skipped_text = f", {skipped} skipped contexts" if skipped else ""
         print(
             f"[constructed] {corpus_id}: {report['triple_count']} triples, "
             f"{report['normalized_phrase_count']} normalized phrases -> "
-            f"{report['entity_row_count']} repeated phrase rows",
+            f"{report['entity_row_count']} repeated phrase rows{skipped_text}",
             flush=True,
         )
     payload = build_index_payload(
         safe_corpus=safe, rows_by_corpus=rows_by_corpus, config=config
     )
     atomic_write_json(args.output_index, payload)
+    construction_duration_seconds = time.monotonic() - construction_started
+    construction_completed_at = utc_now()
     manifest = {
-        "created_at": utc_now(),
+        "created_at": construction_completed_at,
+        "construction_started_at": construction_started_at,
+        "construction_completed_at": construction_completed_at,
+        "construction_duration_seconds": construction_duration_seconds,
         "stage": "build_repeatmem_index",
         "safe_corpus": str(args.safe_corpus.resolve()),
         "safe_corpus_sha256": stable_hash(safe),
@@ -389,6 +427,11 @@ def cmd_build(args: argparse.Namespace) -> int:
         "reports": reports,
     }
     atomic_write_json(args.artifact_root / "construction_manifest.json", manifest)
+    print(
+        f"[timing] RepeatMem construction: "
+        f"{construction_duration_seconds:.3f} seconds",
+        flush=True,
+    )
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     return 0
 
@@ -612,81 +655,720 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return payload
 
 
+def _resolve_manifest_path(value: str, manifest_path: Path) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = manifest_path.parent / path
+    return path.resolve()
+
+
+def _expose_memorydata_methods(memorydata_root: Path) -> None:
+    """Let the loaded RepeatMem methods package find MemoryData adapters."""
+    native_methods_root = (memorydata_root / "methods").resolve()
+    if not native_methods_root.is_dir():
+        raise ValueError(
+            f"MemoryData methods directory not found: {native_methods_root}"
+        )
+
+    methods_package = sys.modules.get("methods")
+    package_paths = getattr(methods_package, "__path__", None)
+    if methods_package is None or package_paths is None:
+        raise RuntimeError("RepeatMem methods package is not loaded")
+
+    native_path = str(native_methods_root)
+    combined_paths = list(package_paths)
+    if native_path not in combined_paths:
+        combined_paths.append(native_path)
+        methods_package.__path__ = combined_paths
+        package_spec = getattr(methods_package, "__spec__", None)
+        if package_spec is not None:
+            package_spec.submodule_search_locations = combined_paths
+
+
+def _indexed_baseline_configuration(
+    *,
+    manifest_path: Path,
+    baseline: str,
+    dataset_path: Path,
+    required_question_ids: Sequence[str],
+) -> tuple[dict[str, Any], dict[str, Any], Path, Path]:
+    """Load canonical configs and verify every selected native index is ready."""
+    manifest_path = manifest_path.expanduser().resolve()
+    manifest = load_json(manifest_path)
+    if manifest.get("schema_version") != 1:
+        raise ValueError("Unsupported baseline index manifest schema")
+    manifest_dataset = manifest.get("dataset") or {}
+    if manifest_dataset.get("sha256") != file_hash(dataset_path):
+        raise ValueError("Baseline index manifest belongs to a different dataset")
+
+    baseline_item = (manifest.get("baselines") or {}).get(baseline)
+    if not isinstance(baseline_item, dict):
+        raise ValueError(f"Baseline index manifest has no {baseline} entry")
+    index_root = _resolve_manifest_path(str(baseline_item["index_root"]), manifest_path)
+    entries = {
+        str(entry.get("question_id")): entry
+        for entry in baseline_item.get("entries") or []
+    }
+    unavailable = []
+    for question_id in required_question_ids:
+        entry = entries.get(str(question_id))
+        if entry is None or entry.get("status") != "ready":
+            unavailable.append(str(question_id))
+            continue
+        index_dir = index_root / str(entry.get("index_dir") or "")
+        if not index_dir.is_dir():
+            unavailable.append(str(question_id))
+    if unavailable:
+        preview = ", ".join(unavailable[:10])
+        suffix = "..." if len(unavailable) > 10 else ""
+        raise ValueError(
+            f"{baseline} has {len(unavailable)} selected native indexes unavailable: "
+            f"{preview}{suffix}. Run build_baseline_indexes.sh first."
+        )
+
+    result_summary = baseline_item.get("result") or {}
+    result_value = str(result_summary.get("path") or "").strip()
+    if not result_value:
+        raise ValueError(f"Baseline manifest has no canonical result config for {baseline}")
+    result_path = _resolve_manifest_path(result_value, manifest_path)
+    source_result = load_json(result_path)
+    agent = dict(source_result.get("agent_config") or {})
+    dataset_config = dict(source_result.get("dataset_config") or {})
+    marker = BASELINE_AGENT_MARKERS[baseline]
+    if marker not in str(agent.get("agent_name") or "").casefold():
+        raise ValueError(f"Manifest result config does not match {baseline}")
+
+    source_dataset_value = str(dataset_config.get("test_files") or "").strip()
+    source_dataset_path = Path(source_dataset_value).expanduser().resolve()
+    if not source_dataset_path.is_file() or file_hash(source_dataset_path) != file_hash(dataset_path):
+        raise ValueError("Manifest result config uses a different source dataset")
+
+    if index_root.parent.name != "agents":
+        raise ValueError(f"Cannot derive artifact root from native index path: {index_root}")
+    artifact_root = index_root.parent.parent
+    expected_name = (
+        f"{agent['agent_name']}_{dataset_config['sub_dataset']}"
+        f"_chunk{agent.get('agent_chunk_size', dataset_config.get('chunk_size'))}"
+        f"_model{agent['model']}"
+    )
+    if index_root.name != expected_name:
+        raise ValueError(
+            f"Canonical config resolves to {expected_name}, not {index_root.name}"
+        )
+    return agent, dataset_config, artifact_root, index_root
+
+
+def _unpack_native_query_data(query_data: Sequence[Any]) -> tuple[Any, Any, Any, Any]:
+    if len(query_data) == 4:
+        return tuple(query_data)  # type: ignore[return-value]
+    if len(query_data) == 3:
+        return (*query_data, None)
+    raise ValueError(f"Unexpected native query tuple length: {len(query_data)}")
+
+
+def _native_query_question_id(
+    qa_pair_id: Any, eval_metadata: Any
+) -> str:
+    metadata = eval_metadata if isinstance(eval_metadata, dict) else {}
+    return str(metadata.get("question_id") or qa_pair_id or "")
+
+
+def _baseline_inference_process_entry(
+    send_connection: Any, context_index: int
+) -> None:
+    """Run one context in a fresh process and persist its checkpoint."""
+    try:
+        state = _BASELINE_INFERENCE_WORKER_STATE
+        if not state:
+            raise RuntimeError("Baseline inference worker state was not initialized")
+
+        memorydata_root = Path(state["memorydata_root"])
+        os.chdir(memorydata_root)
+        _expose_memorydata_methods(memorydata_root)
+        if state["baseline"] == "a_mem" and state.get(
+            "install_a_mem_embedding_compatibility", True
+        ):
+            from build_baseline_indexes import (
+                _install_a_mem_embedding_compatibility,
+            )
+
+            _install_a_mem_embedding_compatibility(memorydata_root)
+
+        save_folder = Path(
+            state["generate_agent_save_folder"](
+                state["agent_config"],
+                state["dataset_config"],
+                context_index,
+            )
+        ).resolve()
+        if state["baseline"] == "mem0":
+            # Mem0 reads this at module import time. A fresh process and
+            # context-local value prevent workers from sharing runtime state.
+            os.environ["MEM0_DIR"] = str(save_folder / "mem0_home")
+
+        started = time.monotonic()
+        agent, _ = state["initialize_and_memorize_agent"](
+            state["agent_config"],
+            state["dataset_config"],
+            str(save_folder),
+            state["context_chunks"][context_index],
+            context_index,
+            state["total_contexts"],
+            load_existing_only=True,
+        )
+        records = []
+        query_index = state["query_offsets"][context_index]
+        wanted_question_ids = state["wanted_question_ids"]
+        for query_data in state["query_answer_pairs"][context_index]:
+            query, answer, qa_pair_id, eval_metadata = _unpack_native_query_data(
+                query_data
+            )
+            question_id = _native_query_question_id(qa_pair_id, eval_metadata)
+            if question_id not in wanted_question_ids:
+                query_index += 1
+                continue
+            agent_output = agent.send_message(
+                query,
+                memorizing=False,
+                query_id=query_index,
+                context_id=context_index,
+                eval_metadata=eval_metadata,
+            )
+            if not isinstance(agent_output, dict):
+                raise TypeError(
+                    f"Native agent returned {type(agent_output).__name__}, expected dict"
+                )
+            record = dict(agent_output)
+            record.update(
+                {
+                    "answer": answer,
+                    "query": query,
+                    "query_id": query_index,
+                    "context_id": context_index,
+                    "qa_pair_id": qa_pair_id,
+                    "eval_metadata": eval_metadata,
+                }
+            )
+            if not isinstance(record.get("retrieved_source_id_groups"), list):
+                raise ValueError(
+                    f"Native result has no provenance groups: {question_id}"
+                )
+            records.append(record)
+            query_index += 1
+
+        if not records:
+            raise ValueError(
+                f"Context {context_index} produced no selected native query records"
+            )
+        checkpoint_path = (
+            Path(state["checkpoint_root"]) / f"context_{context_index:06d}.json"
+        )
+        atomic_write_json(
+            checkpoint_path,
+            {
+                "schema_version": "repeatmem.native-inference-checkpoint.v1",
+                "fingerprint": state["fingerprint"],
+                "context_index": context_index,
+                "records": records,
+            },
+        )
+        payload = {
+            "ok": True,
+            "context_index": context_index,
+            "checkpoint": str(checkpoint_path),
+            "question_ids": [
+                _result_question_id(record) for record in records
+            ],
+            "pid": os.getpid(),
+            "duration_seconds": time.monotonic() - started,
+        }
+    except BaseException as exc:
+        payload = {
+            "ok": False,
+            "context_index": context_index,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "traceback": traceback.format_exc(),
+        }
+    try:
+        send_connection.send(payload)
+    finally:
+        send_connection.close()
+
+
+def _run_isolated_baseline_inference_tasks(
+    context_indices: Sequence[int], max_workers: int
+):
+    """Yield completed native inference tasks while isolating abrupt exits."""
+    process_context = multiprocessing.get_context("fork")
+    pending = iter(context_indices)
+    active: dict[Any, tuple[Any, int]] = {}
+    exhausted = False
+
+    def fill_slots() -> None:
+        nonlocal exhausted
+        while not exhausted and len(active) < max_workers:
+            try:
+                context_index = next(pending)
+            except StopIteration:
+                exhausted = True
+                break
+            receive_connection, send_connection = process_context.Pipe(duplex=False)
+            process = process_context.Process(
+                target=_baseline_inference_process_entry,
+                args=(send_connection, context_index),
+            )
+            process.start()
+            send_connection.close()
+            active[receive_connection] = (process, context_index)
+
+    fill_slots()
+    try:
+        while active:
+            ready_connections = wait_for_connections(list(active), timeout=0.5)
+            for connection in ready_connections:
+                process, context_index = active.pop(connection)
+                try:
+                    payload = connection.recv()
+                except EOFError:
+                    process.join()
+                    payload = {
+                        "ok": False,
+                        "context_index": context_index,
+                        "error_type": "WorkerExit",
+                        "error": (
+                            "Native inference worker exited before returning a result "
+                            f"(pid={process.pid}, exitcode={process.exitcode})"
+                        ),
+                    }
+                finally:
+                    connection.close()
+                process.join()
+                yield payload
+                fill_slots()
+    finally:
+        for connection, (process, _) in active.items():
+            connection.close()
+            if process.is_alive():
+                process.terminate()
+            process.join()
+
+
+def _native_source_matches(
+    payload: dict[str, Any],
+    *,
+    baseline: str,
+    agent_config: dict[str, Any],
+    dataset_path: Path,
+    top_k: int,
+) -> bool:
+    candidate_agent = payload.get("agent_config") or {}
+    candidate_dataset = payload.get("dataset_config") or {}
+    source_value = str(candidate_dataset.get("test_files") or "").strip()
+    try:
+        source_path = Path(source_value).expanduser().resolve()
+        same_dataset = source_path.is_file() and file_hash(source_path) == file_hash(
+            dataset_path
+        )
+    except OSError:
+        same_dataset = False
+    return (
+        BASELINE_AGENT_MARKERS[baseline]
+        in str(candidate_agent.get("agent_name") or "").casefold()
+        and candidate_agent.get("model") == agent_config.get("model")
+        and int(candidate_agent.get("retrieve_num") or 0) >= top_k
+        and same_dataset
+        and bool(candidate_dataset.get("include_question_date_in_query"))
+    )
+
+
+def _valid_cached_native_record(
+    record: dict[str, Any],
+    expected: dict[str, Any],
+) -> bool:
+    return (
+        record.get("status") != "failed"
+        and int(record.get("context_id", -1)) == expected["context_index"]
+        and record.get("query") == expected["query"]
+        and isinstance(record.get("retrieved_source_id_groups"), list)
+    )
+
+
+def _run_parallel_baseline_inference(
+    *,
+    baseline: str,
+    memorydata_root: Path,
+    native_artifact_root: Path,
+    native_root: Path,
+    agent_config: dict[str, Any],
+    dataset_config: dict[str, Any],
+    dataset_path: Path,
+    entries: Sequence[dict[str, Any]],
+    top_k: int,
+    workers: int,
+) -> Path:
+    """Query independent native indexes concurrently with resumable checkpoints."""
+    memorydata_root = memorydata_root.expanduser().resolve()
+    original_cwd = Path.cwd()
+    if str(memorydata_root) not in sys.path:
+        sys.path.insert(0, str(memorydata_root))
+    try:
+        os.chdir(memorydata_root)
+        _expose_memorydata_methods(memorydata_root)
+        from utils.initialization import (
+            create_agent_and_fetch_data,
+            generate_agent_save_folder,
+            initialize_and_memorize_agent,
+        )
+
+        _, context_chunks, query_answer_pairs = create_agent_and_fetch_data(
+            agent_config, dataset_config
+        )
+    finally:
+        os.chdir(original_cwd)
+
+    if len(context_chunks) != len(query_answer_pairs):
+        raise ValueError("MemoryData context/query collection length mismatch")
+
+    query_offsets = []
+    query_offset = 0
+    expected_by_question: dict[str, dict[str, Any]] = {}
+    wanted_question_ids = {str(entry["question_id"]) for entry in entries}
+    for context_index, context_queries in enumerate(query_answer_pairs):
+        query_offsets.append(query_offset)
+        for query_data in context_queries:
+            query, _, qa_pair_id, eval_metadata = _unpack_native_query_data(
+                query_data
+            )
+            question_id = _native_query_question_id(qa_pair_id, eval_metadata)
+            if question_id in wanted_question_ids:
+                if question_id in expected_by_question:
+                    raise ValueError(
+                        f"MemoryData returned duplicate question ID: {question_id}"
+                    )
+                expected_by_question[question_id] = {
+                    "context_index": context_index,
+                    "query": query,
+                }
+            query_offset += 1
+    if set(expected_by_question) != wanted_question_ids:
+        missing = sorted(wanted_question_ids - set(expected_by_question))
+        raise ValueError(
+            f"MemoryData did not load {len(missing)} selected questions: {missing[:10]}"
+        )
+
+    fingerprint = stable_hash(
+        {
+            "baseline": baseline,
+            "agent_name": agent_config.get("agent_name"),
+            "model": agent_config.get("model"),
+            "retrieve_num": agent_config.get("retrieve_num"),
+            "dataset_sha256": file_hash(dataset_path),
+            "include_question_date_in_query": dataset_config.get(
+                "include_question_date_in_query"
+            ),
+        }
+    )
+    checkpoint_root = native_root / "inference_checkpoints"
+    checkpoint_root.mkdir(parents=True, exist_ok=True)
+    combined_path = native_root / "parallel" / f"{baseline}_parallel_results.json"
+    report_path = native_root.parent / "native_inference_report.json"
+
+    records_by_question: dict[str, dict[str, Any]] = {}
+    for candidate in sorted(native_root.rglob("*_results.json")):
+        try:
+            payload = load_json(candidate)
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not _native_source_matches(
+            payload,
+            baseline=baseline,
+            agent_config=agent_config,
+            dataset_path=dataset_path,
+            top_k=top_k,
+        ):
+            continue
+        for record in payload.get("data") or []:
+            question_id = _result_question_id(record)
+            expected = expected_by_question.get(question_id)
+            if expected and _valid_cached_native_record(record, expected):
+                records_by_question[question_id] = record
+
+    for checkpoint_path in sorted(checkpoint_root.glob("context_*.json")):
+        try:
+            checkpoint = load_json(checkpoint_path)
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if (
+            checkpoint.get("schema_version")
+            != "repeatmem.native-inference-checkpoint.v1"
+            or checkpoint.get("fingerprint") != fingerprint
+        ):
+            continue
+        for record in checkpoint.get("records") or []:
+            question_id = _result_question_id(record)
+            expected = expected_by_question.get(question_id)
+            if expected and _valid_cached_native_record(record, expected):
+                records_by_question[question_id] = record
+
+    selected_contexts = sorted(
+        {item["context_index"] for item in expected_by_question.values()}
+    )
+    pending_contexts = [
+        context_index
+        for context_index in selected_contexts
+        if any(
+            question_id not in records_by_question
+            for question_id, expected in expected_by_question.items()
+            if expected["context_index"] == context_index
+        )
+    ]
+    effective_workers = min(workers, len(pending_contexts)) if pending_contexts else 0
+    report: dict[str, Any] = {
+        "schema_version": "repeatmem.native-inference-report.v1",
+        "created_at": utc_now(),
+        "baseline": baseline,
+        "configured_workers": workers,
+        "effective_workers": effective_workers,
+        "selected_context_count": len(selected_contexts),
+        "cached_question_count": len(records_by_question),
+        "pending_context_count": len(pending_contexts),
+        "items": [],
+    }
+    atomic_write_json(report_path, report)
+    print(
+        f"[baseline inference] {baseline}: contexts={len(selected_contexts)} "
+        f"cached={len(records_by_question)} pending={len(pending_contexts)} "
+        f"workers={effective_workers}",
+        flush=True,
+    )
+
+    started = time.monotonic()
+    failures = []
+    if pending_contexts:
+        _BASELINE_INFERENCE_WORKER_STATE.clear()
+        _BASELINE_INFERENCE_WORKER_STATE.update(
+            {
+                "baseline": baseline,
+                "memorydata_root": str(memorydata_root),
+                "agent_config": agent_config,
+                "dataset_config": dataset_config,
+                "context_chunks": context_chunks,
+                "query_answer_pairs": query_answer_pairs,
+                "query_offsets": query_offsets,
+                "total_contexts": len(context_chunks),
+                "wanted_question_ids": wanted_question_ids,
+                "checkpoint_root": str(checkpoint_root),
+                "fingerprint": fingerprint,
+                "generate_agent_save_folder": generate_agent_save_folder,
+                "initialize_and_memorize_agent": initialize_and_memorize_agent,
+            }
+        )
+        completed = 0
+        for worker_result in _run_isolated_baseline_inference_tasks(
+            pending_contexts, effective_workers
+        ):
+            completed += 1
+            report_item = dict(worker_result)
+            if worker_result.get("ok"):
+                checkpoint = load_json(Path(worker_result["checkpoint"]))
+                for record in checkpoint["records"]:
+                    question_id = _result_question_id(record)
+                    expected = expected_by_question.get(question_id)
+                    if not expected or not _valid_cached_native_record(
+                        record, expected
+                    ):
+                        raise ValueError(
+                            f"Invalid native worker checkpoint: {question_id}"
+                        )
+                    records_by_question[question_id] = record
+                print(
+                    f"[{completed}/{len(pending_contexts)} complete] {baseline} "
+                    f"context={worker_result['context_index']} "
+                    f"pid={worker_result['pid']} "
+                    f"seconds={worker_result['duration_seconds']:.1f}",
+                    flush=True,
+                )
+            else:
+                failures.append(worker_result)
+                print(
+                    f"[{completed}/{len(pending_contexts)} failed] {baseline} "
+                    f"context={worker_result['context_index']}: "
+                    f"{worker_result['error_type']}: {worker_result['error']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            report["items"].append(report_item)
+            atomic_write_json(report_path, report)
+
+    missing_question_ids = wanted_question_ids - set(records_by_question)
+    if failures or missing_question_ids:
+        raise RuntimeError(
+            f"{baseline} native inference incomplete: failures={len(failures)}, "
+            f"missing={len(missing_question_ids)}; see {report_path}"
+        )
+
+    ordered_records = [
+        records_by_question[str(entry["question_id"])] for entry in entries
+    ]
+    duration_seconds = time.monotonic() - started
+    payload = {
+        "agent_config": agent_config,
+        "dataset_config": dataset_config,
+        "data": ordered_records,
+        "metrics": {},
+        "time_cost": [duration_seconds],
+        "averaged_metrics": {},
+        "parallel_inference": {
+            "workers": workers,
+            "effective_workers": effective_workers,
+            "cached_question_count": report["cached_question_count"],
+            "executed_context_count": len(pending_contexts),
+            "duration_seconds": duration_seconds,
+            "checkpoint_root": str(checkpoint_root),
+        },
+    }
+    atomic_write_json(combined_path, payload)
+    report["completed_at"] = utc_now()
+    report["duration_seconds"] = duration_seconds
+    report["output"] = str(combined_path)
+    atomic_write_json(report_path, report)
+    return combined_path
+
+
 def cmd_run_baseline(args: argparse.Namespace) -> int:
     output_root = args.output_root.expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
+    dataset_path = args.dataset.expanduser().resolve()
     entries, _, _ = entries_for_mapping(
-        dataset_path=args.dataset.expanduser().resolve(),
+        dataset_path=dataset_path,
         safe_path=args.safe_corpus.expanduser().resolve(),
         mapping_path=args.mapping.expanduser().resolve(),
     )
-    agent = _load_yaml(args.agent_config.expanduser().resolve())
-    marker = BASELINE_AGENT_MARKERS[args.baseline]
-    if marker not in str(agent.get("agent_name") or "").casefold():
-        raise ValueError("Agent config does not match requested baseline")
-    agent["retrieve_num"] = args.top_k
-    agent["agent_variant_tag"] = f"repeatmem-{args.baseline}-k{args.top_k}"
     native_root = output_root / "native"
+
+    if args.index_manifest:
+        if args.force:
+            raise ValueError("--force cannot be used with --index-manifest")
+        agent, dataset_config, native_artifact_root, index_root = (
+            _indexed_baseline_configuration(
+                manifest_path=args.index_manifest,
+                baseline=args.baseline,
+                dataset_path=dataset_path,
+                required_question_ids=[str(entry["question_id"]) for entry in entries],
+            )
+        )
+        agent.pop("agent_variant_tag", None)
+        dataset_config["test_files"] = str(dataset_path)
+        dataset_config["max_test_samples"] = len(load_dataset(dataset_path))
+        dataset_config["include_question_date_in_query"] = True
+        dataset_config["tag"] = "repeatmem_indexed"
+        print(f"Using existing native index: {index_root}")
+    else:
+        agent = _load_yaml(args.agent_config.expanduser().resolve())
+        marker = BASELINE_AGENT_MARKERS[args.baseline]
+        if marker not in str(agent.get("agent_name") or "").casefold():
+            raise ValueError("Agent config does not match requested baseline")
+        agent["agent_variant_tag"] = f"repeatmem-{args.baseline}-k{args.top_k}"
+        native_artifact_root = native_root
+        prepared_dataset = output_root / "dataset.json"
+        atomic_write_json(prepared_dataset, entries)
+        dataset_config = {
+            "dataset": "LongMemEval",
+            "sub_dataset": f"longmemeval_repeatmem_{args.baseline}",
+            "test_files": str(prepared_dataset),
+            "chunk_size": int(agent.get("agent_chunk_size") or 4096),
+            "context_max_length": int(agent.get("input_length_limit") or 400000),
+            "generation_max_length": 100,
+            "max_test_samples": len(entries),
+            "debug": False,
+            "seed": 20260722,
+            "demo_files": "",
+            "use_chat_template": True,
+            "shots": 0,
+            "include_question_date_in_query": True,
+            "tag": f"repeatmem_{args.baseline}_k{args.top_k}",
+        }
+
+    agent["artifact_root"] = str(native_artifact_root)
+    agent["retrieve_num"] = args.top_k
     agent["output_dir"] = str(native_root / "outputs" / args.baseline)
     prepared_agent = output_root / "agent_config.json"
-    prepared_dataset = output_root / "dataset.json"
     dataset_config_path = output_root / "dataset_config.json"
     atomic_write_json(prepared_agent, agent)
-    atomic_write_json(prepared_dataset, entries)
-    dataset_config = {
-        "dataset": "LongMemEval",
-        "sub_dataset": f"longmemeval_repeatmem_{args.baseline}",
-        "test_files": str(prepared_dataset),
-        "chunk_size": int(agent.get("agent_chunk_size") or 4096),
-        "context_max_length": int(agent.get("input_length_limit") or 400000),
-        "generation_max_length": 100,
-        "max_test_samples": len(entries),
-        "debug": False,
-        "seed": 20260722,
-        "demo_files": "",
-        "use_chat_template": True,
-        "shots": 0,
-        "include_question_date_in_query": True,
-        "tag": f"repeatmem_{args.baseline}_k{args.top_k}",
-    }
     atomic_write_json(dataset_config_path, dataset_config)
-    command = [
-        str(args.python.expanduser().resolve()),
-        str(args.memorydata_root.expanduser().resolve() / "main.py"),
-        "--agent_config",
-        str(prepared_agent),
-        "--dataset_config",
-        str(dataset_config_path),
-        "--artifact_root",
-        str(native_root),
-        "--fail_on_recorded_errors",
-    ]
-    if args.force:
-        command.append("--force")
-    atomic_write_json(
-        output_root / "native_command.json",
-        {
-            "command": command,
-            "cwd": str(args.memorydata_root.expanduser().resolve()),
-            "secrets_in_command": False,
-        },
-    )
-    subprocess.run(command, cwd=args.memorydata_root.expanduser().resolve(), check=True)
-    candidates = list(native_root.rglob("*_results.json"))
-    matching = []
-    for path in candidates:
-        payload = load_json(path)
-        name = str(
-            (payload.get("agent_config") or {}).get("agent_name") or ""
-        ).casefold()
-        if marker in name:
-            matching.append(path)
-    if len(matching) != 1:
-        raise ValueError(f"Expected one native result, found: {matching}")
+    if args.index_manifest:
+        atomic_write_json(
+            output_root / "native_command.json",
+            {
+                "mode": "parallel_existing_index_inference",
+                "workers": args.workers,
+                "memorydata_root": str(
+                    args.memorydata_root.expanduser().resolve()
+                ),
+                "existing_index_only": True,
+                "secrets_in_command": False,
+            },
+        )
+        native_result = _run_parallel_baseline_inference(
+            baseline=args.baseline,
+            memorydata_root=args.memorydata_root,
+            native_artifact_root=native_artifact_root,
+            native_root=native_root,
+            agent_config=agent,
+            dataset_config=dataset_config,
+            dataset_path=dataset_path,
+            entries=entries,
+            top_k=args.top_k,
+            workers=args.workers,
+        )
+    else:
+        command = [
+            str(args.python.expanduser().resolve()),
+            str(args.memorydata_root.expanduser().resolve() / "main.py"),
+            "--agent_config",
+            str(prepared_agent),
+            "--dataset_config",
+            str(dataset_config_path),
+            "--artifact_root",
+            str(native_artifact_root),
+            "--fail_on_recorded_errors",
+        ]
+        if args.force:
+            command.append("--force")
+        atomic_write_json(
+            output_root / "native_command.json",
+            {
+                "command": command,
+                "cwd": str(args.memorydata_root.expanduser().resolve()),
+                "secrets_in_command": False,
+                "existing_index_only": False,
+                "workers": 1,
+            },
+        )
+        subprocess.run(
+            command,
+            cwd=args.memorydata_root.expanduser().resolve(),
+            check=True,
+        )
+        candidates = list(native_root.rglob("*_results.json"))
+        matching = []
+        marker = BASELINE_AGENT_MARKERS[args.baseline]
+        for candidate in candidates:
+            payload = load_json(candidate)
+            name = str(
+                (payload.get("agent_config") or {}).get("agent_name") or ""
+            ).casefold()
+            if marker in name:
+                matching.append(candidate)
+        if len(matching) != 1:
+            raise ValueError(f"Expected one native result, found: {matching}")
+        native_result = matching[0]
+
     standardized = standardize_baseline_results(
         baseline=args.baseline,
-        source_path=matching[0],
-        dataset_path=args.dataset.expanduser().resolve(),
+        source_path=native_result,
+        dataset_path=dataset_path,
         safe_path=args.safe_corpus.expanduser().resolve(),
         mapping_path=args.mapping.expanduser().resolve(),
         top_k=args.top_k,
@@ -695,7 +1377,7 @@ def cmd_run_baseline(args: argparse.Namespace) -> int:
     atomic_write_json(output, standardized)
     print(
         json.dumps(
-            {"output": str(output), "native_result": str(matching[0])}, indent=2
+            {"output": str(output), "native_result": str(native_result)}, indent=2
         )
     )
     return 0
@@ -761,14 +1443,33 @@ def cmd_augment(args: argparse.Namespace) -> int:
             }
         else:
             assert client is not None
-            selected, selection_trace = index.select(
-                corpus_id=corpus_id,
-                query=build_question_query(entry),
-                client=client,
-                model=args.selector_model,
-                reasoning_effort=args.selector_reasoning_effort,
-                max_completion_tokens=args.selector_max_completion_tokens,
-            )
+            try:
+                selected, selection_trace = index.select(
+                    corpus_id=corpus_id,
+                    query=build_question_query(entry),
+                    client=client,
+                    model=args.selector_model,
+                    reasoning_effort=args.selector_reasoning_effort,
+                    max_completion_tokens=args.selector_max_completion_tokens,
+                )
+            except ValueError as exc:
+                # A malformed selector response must not abort the benchmark.
+                # Selecting no RepeatMem rows makes the augmented condition use
+                # exactly the native baseline retriever's documents.
+                selected = []
+                selection_trace = {
+                    "stage": "repeatmem_query_entity_selection",
+                    "selector_called": True,
+                    "selected_entity_ids": [],
+                    "fallback": "baseline_retrieval",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                }
+                print(
+                    f"[selector fallback] {corpus_id}: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         selection_path = output_root / "selections" / f"{corpus_id}.json"
         atomic_write_json(selection_path, selection_trace)
         opaque_to_original, order = document_maps(mapping, corpus_id)
@@ -1120,7 +1821,6 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 def add_model_connection(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--base-url", default=None)
-    parser.add_argument("--retries", type=int, default=3)
 
 
 def add_dataset_mapping(parser: argparse.ArgumentParser) -> None:
@@ -1151,7 +1851,6 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--max-session-chars", type=int, default=12000)
     build.add_argument("--ner-max-completion-tokens", type=int, default=512)
     build.add_argument("--triple-max-completion-tokens", type=int, default=2048)
-    build.add_argument("--response-validation-retries", type=int, default=2)
     build.add_argument("--minimum-distinct-documents", type=int, default=2)
     build.add_argument("--workers", type=int, default=4)
     build.add_argument("--force", action="store_true")
@@ -1187,6 +1886,17 @@ def parser() -> argparse.ArgumentParser:
     baseline.add_argument("--memorydata-root", type=Path, default=DEFAULT_MEMORYDATA)
     baseline.add_argument("--python", type=Path, default=DEFAULT_PYTHON)
     baseline.add_argument("--top-k", type=int, default=10)
+    baseline.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Parallel processes for existing-index baseline inference",
+    )
+    baseline.add_argument(
+        "--index-manifest",
+        type=Path,
+        help="Reuse native indexes cataloged by build_baseline_indexes.sh",
+    )
     baseline.add_argument("--output-root", type=Path, required=True)
     baseline.add_argument("--force", action="store_true")
     baseline.set_defaults(func=cmd_run_baseline)
@@ -1232,6 +1942,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--limit must be positive")
     if getattr(args, "top_k", None) is not None and args.top_k <= 0:
         raise SystemExit("--top-k must be positive")
+    if getattr(args, "workers", None) is not None and args.workers <= 0:
+        raise SystemExit("--workers must be positive")
     return int(args.func(args))
 
 

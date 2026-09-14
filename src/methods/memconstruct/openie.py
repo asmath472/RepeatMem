@@ -71,6 +71,7 @@ ONE_SHOT_TRIPLE_RESPONSE = {
 
 OPENIE_PROTOCOL = "hipporag_ner_conditioned_openie_v1"
 PHRASE_NORMALIZATION = "casefold_alnum_whitespace_v1"
+CONTEXT_ATTEMPTS = 3
 HIPPORAG_REFERENCE = "HippoRAG, NeurIPS 2024, Appendix I, Figures 7 and 9"
 HIPPORAG_PAPER_URL = "https://papers.neurips.cc/paper_files/paper/2024/file/6ddc001d07ca4f319af96a3024f6dbd1-Paper-Conference.pdf"
 T = TypeVar("T")
@@ -300,7 +301,6 @@ class BuildConfig:
     max_session_chars: int = 12000
     ner_max_completion_tokens: int = 512
     triple_max_completion_tokens: int = 2048
-    response_validation_retries: int = 2
     minimum_distinct_documents: int = 2
     workers: int = 4
 
@@ -314,8 +314,6 @@ class BuildConfig:
         )
         if any(value <= 0 for value in positive):
             raise ValueError("All construction limits must be positive")
-        if self.response_validation_retries < 0:
-            raise ValueError("response_validation_retries must be nonnegative")
 
 
 class RepeatIndexBuilder:
@@ -347,7 +345,7 @@ class RepeatIndexBuilder:
         messages: list[dict[str, str]],
         max_completion_tokens: int,
         parser: Callable[[Any], T],
-    ) -> tuple[T, dict[str, Any], bool]:
+    ) -> tuple[T, dict[str, Any], bool, bool]:
         """Cache only schema-valid responses and retry invalid model output."""
         request_hash = stable_hash(
             {
@@ -368,10 +366,40 @@ class RepeatIndexBuilder:
             except (OSError, KeyError, TypeError, ValueError):
                 pass
             else:
-                return parsed, cached["response"], True
+                return parsed, cached["response"], True, bool(cached.get("skipped"))
 
         validation_errors: list[str] = []
-        for attempt in range(self.config.response_validation_retries + 1):
+
+        def skip_context(
+            *, last_response: Any, trace: dict[str, Any]
+        ) -> tuple[T, dict[str, Any], bool, bool]:
+            fallback = (
+                {"named_entities": []}
+                if stage == "repeatmem_openie_ner"
+                else {"triples": []}
+            )
+            parsed = parser(fallback)
+            atomic_write_json(
+                path,
+                {
+                    "request_sha256": request_hash,
+                    "response": fallback,
+                    "trace": trace,
+                    "validation_attempt": CONTEXT_ATTEMPTS,
+                    "prior_validation_errors": validation_errors,
+                    "skipped": True,
+                    "skip_reason": "model_or_schema_failure",
+                    "last_invalid_response": last_response,
+                },
+            )
+            print(
+                f"[skipped] {stage} context {path.stem} after "
+                f"{CONTEXT_ATTEMPTS} failed attempts",
+                flush=True,
+            )
+            return parsed, fallback, False, True
+
+        for attempt in range(CONTEXT_ATTEMPTS):
             attempt_messages = list(messages)
             if validation_errors:
                 attempt_messages.append(
@@ -384,21 +412,26 @@ class RepeatIndexBuilder:
                         ),
                     }
                 )
-            response, trace = self.client.chat_json(
-                stage=stage,
-                model=self.config.extractor_model,
-                messages=attempt_messages,
-                max_completion_tokens=max_completion_tokens,
-                reasoning_effort=self.config.extractor_reasoning_effort,
-            )
+            try:
+                response, trace = self.client.chat_json(
+                    stage=stage,
+                    model=self.config.extractor_model,
+                    messages=attempt_messages,
+                    max_completion_tokens=max_completion_tokens,
+                    reasoning_effort=self.config.extractor_reasoning_effort,
+                )
+            except Exception as exc:
+                validation_errors.append(str(exc))
+                return skip_context(
+                    last_response=None,
+                    trace={"stage": stage, "error": str(exc)},
+                )
             try:
                 parsed = parser(response)
             except (TypeError, ValueError) as exc:
                 validation_errors.append(str(exc))
-                if attempt == self.config.response_validation_retries:
-                    raise ValueError(
-                        f"{stage} failed schema validation after {attempt + 1} attempts: {exc}"
-                    ) from exc
+                if attempt == CONTEXT_ATTEMPTS - 1:
+                    return skip_context(last_response=response, trace=trace)
                 continue
             atomic_write_json(
                 path,
@@ -410,7 +443,7 @@ class RepeatIndexBuilder:
                     "prior_validation_errors": validation_errors,
                 },
             )
-            return parsed, response, False
+            return parsed, response, False, False
         raise AssertionError("unreachable")
 
     def build_corpus(
@@ -431,7 +464,7 @@ class RepeatIndexBuilder:
 
         def extract_ner(index_chunk: tuple[int, dict[str, str]]) -> dict[str, Any]:
             index, chunk = index_chunk
-            entities, response, cached = self._validated_call(
+            entities, response, cached, skipped = self._validated_call(
                 ner_root / f"chunk_{index + 1:04d}.json",
                 stage="repeatmem_openie_ner",
                 messages=ner_messages(chunk),
@@ -443,6 +476,7 @@ class RepeatIndexBuilder:
                 "named_entities": entities,
                 "response": response,
                 "cached": cached,
+                "skipped": skipped,
             }
 
         ner_results = self._parallel(extract_ner, list(enumerate(chunks)))
@@ -450,7 +484,21 @@ class RepeatIndexBuilder:
         def extract_triples(index_ner: tuple[int, dict[str, Any]]) -> dict[str, Any]:
             index, ner = index_ner
             chunk = ner["chunk"]
-            triples, response, cached = self._validated_call(
+            if ner["skipped"]:
+                return {
+                    "source_id": chunk["source_id"],
+                    "document_id": chunk["document_id"],
+                    "date": chunk["date"],
+                    "named_entities": [],
+                    "triples": [],
+                    "ner_cache_hit": ner["cached"],
+                    "triple_cache_hit": False,
+                    "raw_ner_response": ner["response"],
+                    "raw_triple_response": None,
+                    "skipped": True,
+                    "skip_stage": "ner",
+                }
+            triples, response, cached, skipped = self._validated_call(
                 triple_root / f"chunk_{index + 1:04d}.json",
                 stage="repeatmem_openie_triples",
                 messages=triple_messages(chunk, ner["named_entities"]),
@@ -467,6 +515,8 @@ class RepeatIndexBuilder:
                 "triple_cache_hit": cached,
                 "raw_ner_response": ner["response"],
                 "raw_triple_response": response,
+                "skipped": skipped,
+                "skip_stage": "triples" if skipped else None,
             }
 
         openie_results = self._parallel(extract_triples, list(enumerate(ner_results)))
@@ -501,6 +551,18 @@ class RepeatIndexBuilder:
             "triple_cache_hits": sum(
                 result["triple_cache_hit"] for result in openie_results
             ),
+            "skipped_context_count": sum(
+                bool(result["skipped"]) for result in openie_results
+            ),
+            "skipped_contexts": [
+                {
+                    "source_id": result["source_id"],
+                    "document_id": result["document_id"],
+                    "stage": result["skip_stage"],
+                }
+                for result in openie_results
+                if result["skipped"]
+            ],
         }
         atomic_write_json(root / "build_report.json", report)
         return rows, report
@@ -531,6 +593,8 @@ def build_index_payload(
             ],
             "phrase_normalization": PHRASE_NORMALIZATION,
             "minimum_distinct_documents": config.minimum_distinct_documents,
+            "context_attempts": CONTEXT_ATTEMPTS,
+            "context_failure_policy": "cache empty result and skip context",
             "semantic_entity_merging": False,
             "query_answer_oracle_input_available": False,
         },

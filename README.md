@@ -24,6 +24,8 @@ identity verification, or connected-component clustering.
 - `src/methods/meminference/repeatmem.py`: Index selection, posting expansion, and baseline merging.
 - `src/methods/common.py`: Shared schemas, serialization, and corpus/ID mapping.
 - `src/run_longmemeval.py`: Staged LongMemEval command-line harness.
+- `src/build_baseline_indexes.py`: Native baseline index catalog and build-only harness.
+- `bash/build_baseline_indexes.sh`: Configurable entry point for existing and missing indexes.
 - `src/examples/run_live_example.py`: Small live API construction and inference example.
 - `data/repeatmem_live_example/input.json`: Short example adapted from LongMemEval case `5a4f22c0`.
 
@@ -49,6 +51,59 @@ cd "$RM_ROOT"
 
 ## 전체 실행
 
+### 0. Existing LongMemEval-S baseline indexes
+
+MemoryData's A-Mem, Mem0, and LightMem indexes remain in their native formats.
+The script validates each `exp_N` directory, maps it to the dataset's
+`question_id`, and writes a portable manifest. All external defaults are
+declared together at the top of the Bash file. Override `EXTERNAL_ROOT`,
+`MD_ROOT`, `MD_ARTIFACT_ROOT`, or `DATA` after moving the repositories.
+
+```bash
+# Read-only: validate and catalog indexes already produced by MemoryData.
+bash bash/build_baseline_indexes.sh catalog
+
+# Show which contexts would make live API calls.
+DRY_RUN=1 bash bash/build_baseline_indexes.sh build
+
+# Build all missing A-Mem and Mem0 indexes without answer queries.
+export OPENAI_API_KEY='...'
+BASELINES='a_mem mem0' WORKERS=4 bash bash/build_baseline_indexes.sh build
+```
+
+Use `MAX_BUILDS=1` for at most one live context per selected baseline. `START`, `END`, and
+`INDICES=0,7,19` restrict the selected contexts. A directory with partial
+native state is skipped unless `REBUILD_INCOMPLETE=1` is set; that option
+deletes and rebuilds only partial states. `FORCE=1` rebuilds even ready
+indexes and is unnecessary for a normal resume.
+
+`WORKERS` controls process-level parallelism across independent `exp_N`
+directories and defaults to 4. Every context runs in a fresh process because
+Mem0 uses process-global environment configuration and native storage clients.
+An abrupt native worker exit therefore fails only that context while the other
+contexts continue. Blank facts are discarded before embedding. Mem0 action
+responses are also checked against the temporary IDs present in its update
+prompt and retried when an UPDATE or DELETE names an unavailable ID. Lower
+`WORKERS` if the API returns rate-limit errors.
+`BASELINES` limits construction work; the final manifest still catalogs all
+three methods by default. Set `CATALOG_BASELINES` only when a subset manifest
+is intentional.
+
+Resume a failed Mem0 build with:
+
+```bash
+BASELINES='mem0' REBUILD_INCOMPLETE=1 WORKERS=4 \
+  bash bash/build_baseline_indexes.sh build
+```
+
+The output is
+`artifacts/baseline_indexes/longmemeval_s/manifest.json`. Each
+`entry.index_dir` is relative to its baseline's `index_root`, so moving an
+index tree requires changing only the root declaration and regenerating the
+manifest. The build action calls MemoryData's native
+`initialize_and_memorize_agent`; it does not run evaluation questions or
+answer generation.
+
 ### 1. 구축용 안전 코퍼스와 ID 매핑
 
 ```bash
@@ -65,6 +120,10 @@ cd "$RM_ROOT"
 RepeatMem S0001 ──> 원문 haystack_session_id
 baseline neutral/source ID ──> 원문 haystack_session_id
 ```
+
+If a question contains the same session ID and exact conversation more than once,
+preparation keeps its final occurrence. Conflicting content under one ID and
+duplicate IDs with ambiguous segment metadata are rejected.
 
 LongMemEval의 `session_segments`가 있으면 각 `neutral_source_id`를 `container_session_id` 원문 세션으로 접는다. 중복 source ID, 불완전 세그먼트, 내용·순서·날짜·파일 해시 불일치는 오류다.
 
@@ -83,8 +142,15 @@ LongMemEval의 `session_segments`가 있으면 각 `neutral_source_id`를 `conta
 ```
 
 Each chunk makes one NER call and one NER-conditioned triple call. Valid
-responses are cached by the complete request hash. Invalid schemas are retried
-and are not accepted as cache entries. Pass `--force` to make new OpenIE calls.
+responses are cached by the complete request hash. An invalid schema is tried
+at most three times; after the third failure, the context is cached as skipped
+with an empty stage result and construction continues. Skip details are stored
+in each corpus `build_report.json`. Pass `--force` to make new OpenIE calls.
+
+The RepeatMem-only wall time is printed after this stage and stored as
+`construction_duration_seconds` in `index-build/construction_manifest.json`.
+Empty model responses use the same fixed three-attempt policy with an adaptive
+completion-token budget. Retry counts are not exposed as run options.
 
 ### 3. A-Mem, Mem0, LightMem baseline 실행
 
@@ -273,9 +339,26 @@ OpenIE responses after the first live run.
 
 ## Full LongMemEval harness
 
+The harness reads the native indexes cataloged in
+`artifacts/baseline_indexes/longmemeval_s/manifest.json`. It validates every
+selected context before querying, so it will not silently rebuild an unavailable
+native index.
+
 ```bash
 cd /mnt/disk1/shan/RepeatMem
 export OPENAI_API_KEY='...'
-./bash/run_longmemeval.sh
-LIMIT=0 BASELINES="a_mem mem0 lightmem" ./bash/run_longmemeval.sh
+
+# Three-question smoke test with all methods.
+LIMIT=3 BASELINES='a_mem mem0 lightmem' \
+  OUT="$PWD/artifacts/smoke3-indexed" \
+  ./bash/run_longmemeval.sh
+
+# Full 500-question paired experiment.
+LIMIT=0 BASELINES='a_mem mem0 lightmem' \
+  OUT="$PWD/artifacts/longmemeval" \
+  ./bash/run_longmemeval.sh
 ```
+
+Rerunning the same command reuses validated OpenIE, native query, selection, and
+answer artifacts. Complete any `incomplete` native indexes and regenerate the
+manifest before starting a full run.
