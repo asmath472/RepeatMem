@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-"""Run staged LongMemEval comparisons for A-Mem, Mem0, LightMem, and RepeatMem.
+"""Run staged memory-benchmark comparisons for A-Mem, Mem0, LightMem, and RepeatMem.
 
 Prepare a construction-safe corpus, build its entity index, run or import native
 baseline retrieval, augment retrieval, generate paired answers, and evaluate.
@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import multiprocessing
 import os
 import re
 import statistics
-import subprocess
 import sys
 import time
 import traceback
@@ -23,6 +23,14 @@ from multiprocessing.connection import wait as wait_for_connections
 from pathlib import Path
 from typing import Any, Sequence
 
+from tqdm.auto import tqdm
+
+from benchmark_data import (
+    flatten_questions,
+    format_question_query,
+    memorydata_runtime,
+)
+from mem0_compat import install_mem0_response_compatibility
 from methods.common import (
     atomic_write_json,
     dedupe,
@@ -41,6 +49,7 @@ from methods.memconstruct import (
     convert_legacy_index,
 )
 from methods.meminference import (
+    SELECTION_LANGUAGE,
     RepeatIndex,
     compose_retrieval,
     validate_selected_entity_ids,
@@ -260,7 +269,7 @@ def require_client(args: argparse.Namespace) -> OpenAIClient:
 def load_dataset(path: Path) -> list[dict[str, Any]]:
     payload = load_json(path)
     if not isinstance(payload, list):
-        raise ValueError("LongMemEval dataset must be a JSON list")
+        raise ValueError("Benchmark dataset must be a JSON list")
     return payload
 
 
@@ -304,15 +313,7 @@ def entries_for_mapping(
 
 
 def build_question_query(entry: dict[str, Any]) -> str:
-    question = str(entry.get("question") or "").strip()
-    date = str(entry.get("question_date") or "").strip()
-    if date:
-        return (
-            f"Question date (use as the current/reference date): {date}\n"
-            "Use this date when interpreting relative dates and times.\n\n"
-            f"Question: {question}"
-        )
-    return f"Question: {question}"
+    return format_question_query(entry)
 
 
 def document_maps(
@@ -359,7 +360,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         "stage": "prepare_longmemeval",
         "dataset": str(dataset_path),
         "dataset_sha256": file_hash(dataset_path),
-        "question_count": len(entries),
+        "corpus_count": len(entries),
+        "question_count": len(flatten_questions(entries)),
         "session_count": sum(len(rows) for rows in safe["corpora"].values()),
         "safe_corpus": str(args.safe_corpus.resolve()),
         "safe_corpus_sha256": stable_hash(safe),
@@ -377,7 +379,6 @@ def build_config(args: argparse.Namespace) -> BuildConfig:
         extractor_reasoning_effort=args.extractor_reasoning_effort,
         max_session_chars=args.max_session_chars,
         ner_max_completion_tokens=args.ner_max_completion_tokens,
-        triple_max_completion_tokens=args.triple_max_completion_tokens,
         minimum_distinct_documents=args.minimum_distinct_documents,
         workers=args.workers,
     )
@@ -402,9 +403,10 @@ def cmd_build(args: argparse.Namespace) -> int:
         skipped = report.get("skipped_context_count", 0)
         skipped_text = f", {skipped} skipped contexts" if skipped else ""
         print(
-            f"[constructed] {corpus_id}: {report['triple_count']} triples, "
-            f"{report['normalized_phrase_count']} normalized phrases -> "
-            f"{report['entity_row_count']} repeated phrase rows{skipped_text}",
+            f"[constructed] {corpus_id}: "
+            f"{report['named_entity_mention_count']} NER key mentions, "
+            f"{report['normalized_entity_count']} normalized keys -> "
+            f"{report['entity_row_count']} key rows{skipped_text}",
             flush=True,
         )
     payload = build_index_payload(
@@ -506,12 +508,15 @@ def standardize_baseline_results(
     source_dataset = {
         str(row.get("question_id")): row for row in load_dataset(source_dataset_path)
     }
+    questions = flatten_questions(entries)
     for entry in entries:
         corpus_id = str(entry["question_id"])
         source_entry = source_dataset.get(corpus_id)
         if source_entry is None:
             raise ValueError(f"Native source dataset missing corpus: {corpus_id}")
         comparison_fields = (
+            "benchmark",
+            "qa_pairs",
             "question",
             "question_date",
             "haystack_session_ids",
@@ -524,7 +529,7 @@ def standardize_baseline_results(
             raise ValueError(f"Native baseline source corpus mismatch: {corpus_id}")
     qdate_enabled = bool(source_dataset_config.get("include_question_date_in_query"))
     if (
-        any(str(entry.get("question_date") or "").strip() for entry in entries)
+        any(str(question.get("question_date") or "").strip() for question in questions)
         and not qdate_enabled
         and not allow_query_policy_mismatch
     ):
@@ -540,11 +545,12 @@ def standardize_baseline_results(
                 raise ValueError(f"Duplicate baseline result: {question_id}")
             source_rows[question_id] = row
     records = []
-    for entry in entries:
-        corpus_id = str(entry["question_id"])
-        if corpus_id not in source_rows:
-            raise ValueError(f"Baseline result missing corpus: {corpus_id}")
-        row = source_rows[corpus_id]
+    for question in questions:
+        question_id = str(question["question_id"])
+        corpus_id = str(question["corpus_id"])
+        if question_id not in source_rows:
+            raise ValueError(f"Baseline result missing question: {question_id}")
+        row = source_rows[question_id]
         groups = row.get("retrieved_source_id_groups")
         if not isinstance(groups, list):
             raise ValueError(f"Missing provenance groups: {baseline}/{corpus_id}")
@@ -577,9 +583,10 @@ def standardize_baseline_results(
             raise ValueError(f"retrieved_memories must be a list: {corpus_id}")
         records.append(
             {
+                "question_id": question_id,
                 "corpus_id": corpus_id,
                 "baseline": baseline,
-                "query": build_question_query(entry),
+                "query": build_question_query(question),
                 "native_retrieval_k": native_k,
                 "native_retrieved_memories": raw_memories,
                 "native_ranked_source_id_groups": native_source_groups,
@@ -614,6 +621,82 @@ def standardize_baseline_results(
         "top_k": top_k,
         "records": records,
     }
+
+
+def validate_cached_baseline_retrieval(
+    *,
+    path: Path,
+    baseline: str,
+    dataset_path: Path,
+    safe_path: Path,
+    mapping_path: Path,
+    top_k: int,
+) -> dict[str, Any]:
+    """Validate a standardized baseline artifact before reusing it."""
+    entries, safe, mapping = entries_for_mapping(
+        dataset_path=dataset_path,
+        safe_path=safe_path,
+        mapping_path=mapping_path,
+    )
+    payload = load_json(path)
+    expected_metadata = {
+        "schema_version": "repeatmem.baseline-retrieval.v1",
+        "baseline": baseline,
+        "dataset_sha256": file_hash(dataset_path),
+        "safe_corpus_sha256": stable_hash(safe),
+        "mapping_sha256": file_hash(mapping_path),
+        "top_k": top_k,
+    }
+    for key, expected in expected_metadata.items():
+        if payload.get(key) != expected:
+            raise ValueError(
+                f"Cached baseline {key} mismatch: "
+                f"expected {expected!r}, got {payload.get(key)!r}"
+            )
+
+    questions = flatten_questions(entries)
+    expected_questions = {
+        str(question["question_id"]): question for question in questions
+    }
+    records = payload.get("records")
+    if not isinstance(records, list):
+        raise ValueError("Cached baseline records must be a list")
+    cached_records: dict[str, dict[str, Any]] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("Cached baseline record must be an object")
+        question_id = str(record.get("question_id") or record.get("corpus_id") or "")
+        if not question_id or question_id in cached_records:
+            raise ValueError(f"Missing or duplicate cached question ID: {question_id!r}")
+        cached_records[question_id] = record
+    if set(cached_records) != set(expected_questions):
+        raise ValueError("Cached baseline question IDs differ from prepared dataset")
+
+    for question_id, question in expected_questions.items():
+        record = cached_records[question_id]
+        corpus_id = str(question["corpus_id"])
+        if (
+            str(record.get("corpus_id") or "") != corpus_id
+            or record.get("baseline") != baseline
+            or record.get("query") != build_question_query(question)
+        ):
+            raise ValueError(f"Cached baseline record mismatch: {question_id}")
+        ranked = record.get("baseline_ranked_document_ids")
+        if (
+            not isinstance(ranked, list)
+            or any(not isinstance(value, str) for value in ranked)
+            or len(ranked) != len(set(ranked))
+            or len(ranked) > top_k
+        ):
+            raise ValueError(f"Invalid cached baseline ranking: {question_id}")
+        _, document_order = document_maps(mapping, corpus_id)
+        unknown = set(ranked) - set(document_order)
+        if unknown:
+            raise ValueError(
+                f"Cached baseline contains unknown documents: "
+                f"{question_id}/{sorted(unknown)}"
+            )
+    return payload
 
 
 def cmd_import_baseline(args: argparse.Namespace) -> int:
@@ -805,6 +888,7 @@ def _baseline_inference_process_entry(
             # Mem0 reads this at module import time. A fresh process and
             # context-local value prevent workers from sharing runtime state.
             os.environ["MEM0_DIR"] = str(save_folder / "mem0_home")
+            install_mem0_response_compatibility(memorydata_root)
 
         started = time.monotonic()
         agent, _ = state["initialize_and_memorize_agent"](
@@ -814,7 +898,14 @@ def _baseline_inference_process_entry(
             state["context_chunks"][context_index],
             context_index,
             state["total_contexts"],
-            load_existing_only=True,
+            load_existing_only=state.get("load_existing_only", True),
+            force_rebuild=(
+                state.get("force_rebuild", False)
+                or (
+                    state["baseline"] == "mem0"
+                    and not state.get("load_existing_only", True)
+                )
+            ),
         )
         records = []
         query_index = state["query_offsets"][context_index]
@@ -998,7 +1089,6 @@ def _run_parallel_baseline_inference(
     *,
     baseline: str,
     memorydata_root: Path,
-    native_artifact_root: Path,
     native_root: Path,
     agent_config: dict[str, Any],
     dataset_config: dict[str, Any],
@@ -1006,6 +1096,8 @@ def _run_parallel_baseline_inference(
     entries: Sequence[dict[str, Any]],
     top_k: int,
     workers: int,
+    load_existing_only: bool = True,
+    force_rebuild: bool = False,
 ) -> Path:
     """Query independent native indexes concurrently with resumable checkpoints."""
     memorydata_root = memorydata_root.expanduser().resolve()
@@ -1021,9 +1113,12 @@ def _run_parallel_baseline_inference(
             initialize_and_memorize_agent,
         )
 
-        _, context_chunks, query_answer_pairs = create_agent_and_fetch_data(
-            agent_config, dataset_config
-        )
+        if any(entry.get("qa_pairs") is not None for entry in entries):
+            context_chunks, query_answer_pairs = memorydata_runtime(entries)
+        else:
+            _, context_chunks, query_answer_pairs = create_agent_and_fetch_data(
+                agent_config, dataset_config
+            )
     finally:
         os.chdir(original_cwd)
 
@@ -1033,7 +1128,10 @@ def _run_parallel_baseline_inference(
     query_offsets = []
     query_offset = 0
     expected_by_question: dict[str, dict[str, Any]] = {}
-    wanted_question_ids = {str(entry["question_id"]) for entry in entries}
+    questions = flatten_questions(entries)
+    wanted_question_ids = {
+        str(question["question_id"]) for question in questions
+    }
     for context_index, context_queries in enumerate(query_answer_pairs):
         query_offsets.append(query_offset)
         for query_data in context_queries:
@@ -1160,6 +1258,8 @@ def _run_parallel_baseline_inference(
                 "wanted_question_ids": wanted_question_ids,
                 "checkpoint_root": str(checkpoint_root),
                 "fingerprint": fingerprint,
+                "load_existing_only": load_existing_only,
+                "force_rebuild": force_rebuild,
                 "generate_agent_save_folder": generate_agent_save_folder,
                 "initialize_and_memorize_agent": initialize_and_memorize_agent,
             }
@@ -1209,7 +1309,7 @@ def _run_parallel_baseline_inference(
         )
 
     ordered_records = [
-        records_by_question[str(entry["question_id"])] for entry in entries
+        records_by_question[str(question["question_id"])] for question in questions
     ]
     duration_seconds = time.monotonic() - started
     payload = {
@@ -1240,6 +1340,47 @@ def cmd_run_baseline(args: argparse.Namespace) -> int:
     output_root = args.output_root.expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
     dataset_path = args.dataset.expanduser().resolve()
+    cached_output = output_root / "retrieval.json"
+    if getattr(args, "reuse_result", False) and args.force:
+        raise ValueError("--reuse-result cannot be combined with --force")
+    if getattr(args, "reuse_result", False):
+        if cached_output.is_file():
+            try:
+                validate_cached_baseline_retrieval(
+                    path=cached_output,
+                    baseline=args.baseline,
+                    dataset_path=dataset_path,
+                    safe_path=args.safe_corpus.expanduser().resolve(),
+                    mapping_path=args.mapping.expanduser().resolve(),
+                    top_k=args.top_k,
+                )
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                print(
+                    f"[baseline cache] {args.baseline}: miss ({exc}); "
+                    "running native baseline",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[baseline cache] {args.baseline}: hit {cached_output}",
+                    flush=True,
+                )
+                print(
+                    json.dumps(
+                        {
+                            "output": str(cached_output),
+                            "cache_reused": True,
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+        else:
+            print(
+                f"[baseline cache] {args.baseline}: miss "
+                f"({cached_output} does not exist); running native baseline",
+                flush=True,
+            )
     entries, _, _ = entries_for_mapping(
         dataset_path=dataset_path,
         safe_path=args.safe_corpus.expanduser().resolve(),
@@ -1273,9 +1414,15 @@ def cmd_run_baseline(args: argparse.Namespace) -> int:
         native_artifact_root = native_root
         prepared_dataset = output_root / "dataset.json"
         atomic_write_json(prepared_dataset, entries)
+        benchmark_name = str(
+            entries[0].get("benchmark") or "longmemeval"
+        ).casefold()
+        dataset_variant = file_hash(prepared_dataset)[:12]
         dataset_config = {
-            "dataset": "LongMemEval",
-            "sub_dataset": f"longmemeval_repeatmem_{args.baseline}",
+            "dataset": benchmark_name,
+            "sub_dataset": (
+                f"{benchmark_name}_repeatmem_{args.baseline}_{dataset_variant}"
+            ),
             "test_files": str(prepared_dataset),
             "chunk_size": int(agent.get("agent_chunk_size") or 4096),
             "context_max_length": int(agent.get("input_length_limit") or 400000),
@@ -1313,7 +1460,6 @@ def cmd_run_baseline(args: argparse.Namespace) -> int:
         native_result = _run_parallel_baseline_inference(
             baseline=args.baseline,
             memorydata_root=args.memorydata_root,
-            native_artifact_root=native_artifact_root,
             native_root=native_root,
             agent_config=agent,
             dataset_config=dataset_config,
@@ -1323,47 +1469,29 @@ def cmd_run_baseline(args: argparse.Namespace) -> int:
             workers=args.workers,
         )
     else:
-        command = [
-            str(args.python.expanduser().resolve()),
-            str(args.memorydata_root.expanduser().resolve() / "main.py"),
-            "--agent_config",
-            str(prepared_agent),
-            "--dataset_config",
-            str(dataset_config_path),
-            "--artifact_root",
-            str(native_artifact_root),
-            "--fail_on_recorded_errors",
-        ]
-        if args.force:
-            command.append("--force")
         atomic_write_json(
             output_root / "native_command.json",
             {
-                "command": command,
-                "cwd": str(args.memorydata_root.expanduser().resolve()),
-                "secrets_in_command": False,
+                "mode": "parallel_build_or_reuse_and_infer",
+                "workers": args.workers,
+                "memorydata_root": str(args.memorydata_root.expanduser().resolve()),
                 "existing_index_only": False,
-                "workers": 1,
+                "secrets_in_command": False,
             },
         )
-        subprocess.run(
-            command,
-            cwd=args.memorydata_root.expanduser().resolve(),
-            check=True,
+        native_result = _run_parallel_baseline_inference(
+            baseline=args.baseline,
+            memorydata_root=args.memorydata_root,
+            native_root=native_root,
+            agent_config=agent,
+            dataset_config=dataset_config,
+            dataset_path=dataset_path,
+            entries=entries,
+            top_k=args.top_k,
+            workers=args.workers,
+            load_existing_only=False,
+            force_rebuild=args.force,
         )
-        candidates = list(native_root.rglob("*_results.json"))
-        matching = []
-        marker = BASELINE_AGENT_MARKERS[args.baseline]
-        for candidate in candidates:
-            payload = load_json(candidate)
-            name = str(
-                (payload.get("agent_config") or {}).get("agent_name") or ""
-            ).casefold()
-            if marker in name:
-                matching.append(candidate)
-        if len(matching) != 1:
-            raise ValueError(f"Expected one native result, found: {matching}")
-        native_result = matching[0]
 
     standardized = standardize_baseline_results(
         baseline=args.baseline,
@@ -1373,7 +1501,7 @@ def cmd_run_baseline(args: argparse.Namespace) -> int:
         mapping_path=args.mapping.expanduser().resolve(),
         top_k=args.top_k,
     )
-    output = output_root / "retrieval.json"
+    output = cached_output
     atomic_write_json(output, standardized)
     print(
         json.dumps(
@@ -1383,18 +1511,86 @@ def cmd_run_baseline(args: argparse.Namespace) -> int:
     return 0
 
 
-def load_replay_selections(path: Path) -> dict[str, list[str]]:
+def load_replay_selections(
+    path: Path,
+    *,
+    expected_provenance: dict[str, Any] | None = None,
+) -> dict[str, list[str] | str]:
     payload = load_json(path)
+    if expected_provenance is not None:
+        if not isinstance(payload, dict):
+            raise ValueError("Automatic selection cache must be a JSON object")
+        if payload.get("schema_version") != "repeatmem.selection-cache.v2":
+            raise ValueError(
+                "Automatic selection cache has no compatible provenance; "
+                "remove it or use --selection-replay explicitly"
+            )
+        observed = payload.get("provenance")
+        if not isinstance(observed, dict):
+            raise ValueError("Automatic selection cache has no provenance object")
+        mismatches = [
+            key
+            for key, value in expected_provenance.items()
+            if observed.get(key) != value
+        ]
+        if mismatches:
+            raise ValueError(
+                "Automatic selection cache provenance mismatch: "
+                + ", ".join(mismatches)
+            )
     if isinstance(payload, dict) and isinstance(payload.get("selections"), dict):
         payload = payload["selections"]
     if not isinstance(payload, dict):
         raise ValueError("Selection replay must be a corpus_id -> entity_ids object")
-    result: dict[str, list[str]] = {}
+    result: dict[str, list[str] | str] = {}
     for key, value in payload.items():
-        if not isinstance(value, list):
-            raise ValueError(f"Selection replay value must be a list: {key}")
-        result[str(key)] = dedupe(value)
+        if isinstance(value, dict):
+            value = value.get("selection_expression")
+        if isinstance(value, str) and value.strip():
+            result[str(key)] = value.strip()
+        elif isinstance(value, list):
+            result[str(key)] = dedupe(value)
+        else:
+            raise ValueError(
+                f"Selection replay value must be an expression string or entity ID list: {key}"
+            )
     return result
+
+
+def selection_cache_provenance(
+    *,
+    dataset_path: Path,
+    safe: dict[str, Any],
+    mapping_path: Path,
+    index_path: Path,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Inputs that make a query-to-expression selection cache reusable."""
+
+    return {
+        "selection_language": SELECTION_LANGUAGE,
+        "dataset_sha256": file_hash(dataset_path),
+        "safe_corpus_sha256": stable_hash(safe),
+        "mapping_sha256": file_hash(mapping_path),
+        "index_sha256": file_hash(index_path),
+        "selector_model": args.selector_model,
+        "selector_reasoning_effort": args.selector_reasoning_effort,
+        "selector_max_completion_tokens": args.selector_max_completion_tokens,
+        "selector_validation_retries": args.selector_validation_retries,
+        "base_url": args.base_url,
+    }
+
+
+def selection_cache_payload(
+    selections: dict[str, list[str] | str],
+    provenance: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "schema_version": "repeatmem.selection-cache.v2",
+        "updated_at": utc_now(),
+        "provenance": provenance,
+        "selections": selections,
+    }
 
 
 def cmd_augment(args: argparse.Namespace) -> int:
@@ -1412,68 +1608,183 @@ def cmd_augment(args: argparse.Namespace) -> int:
         raise ValueError("Unsupported baseline retrieval schema")
     if baseline.get("dataset_sha256") != file_hash(dataset_path):
         raise ValueError("Baseline retrieval dataset hash mismatch")
-    top_k = int(baseline.get("top_k") or 0)
-    if args.top_k is not None and args.top_k != top_k:
-        raise ValueError("Augmentation top_k must equal baseline top_k")
-    by_corpus = {row["corpus_id"]: row for row in baseline.get("records") or []}
-    if set(by_corpus) != {str(row["question_id"]) for row in entries}:
-        raise ValueError("Baseline retrieval corpus IDs differ from prepared dataset")
-    replay = (
-        load_replay_selections(args.selection_replay)
-        if args.selection_replay
+    native_retrieval_depth = int(baseline.get("top_k") or 0)
+    top_k = args.top_k if args.top_k is not None else min(10, native_retrieval_depth)
+    if top_k <= 0 or top_k > native_retrieval_depth:
+        raise ValueError(
+            "Augmentation top_k must be positive and no larger than native depth"
+        )
+    questions = flatten_questions(entries)
+    by_question = {
+        str(row.get("question_id") or row["corpus_id"]): row
+        for row in baseline.get("records") or []
+    }
+    expected_question_ids = {str(row["question_id"]) for row in questions}
+    if set(by_question) != expected_question_ids:
+        raise ValueError("Baseline retrieval question IDs differ from prepared dataset")
+    provenance = selection_cache_provenance(
+        dataset_path=dataset_path,
+        safe=safe,
+        mapping_path=args.mapping.expanduser().resolve(),
+        index_path=args.index.expanduser().resolve(),
+        args=args,
+    )
+    cache_path = (
+        args.selection_cache.expanduser().resolve()
+        if args.selection_cache
         else None
     )
-    if replay is not None and set(replay) != set(by_corpus):
-        raise ValueError("Selection replay corpus IDs differ from baseline")
-    client = None if replay is not None else require_client(args)
+    if args.refresh_selection_cache and cache_path is None:
+        raise ValueError("--refresh-selection-cache requires --selection-cache")
+    replay_source = (
+        args.selection_replay.expanduser().resolve()
+        if args.selection_replay
+        else cache_path
+        if cache_path is not None
+        and cache_path.is_file()
+        and not args.refresh_selection_cache
+        else None
+    )
+    replay = (
+        load_replay_selections(
+            replay_source,
+            expected_provenance=(provenance if replay_source == cache_path else None),
+        )
+        if replay_source is not None
+        else {}
+    )
+    if args.selection_replay and set(replay) != set(by_question):
+        raise ValueError("Selection replay question IDs differ from baseline")
+    unknown_replay_ids = set(replay) - expected_question_ids
+    if unknown_replay_ids:
+        raise ValueError("Selection cache contains question IDs outside the dataset")
+    missing_selection_ids = expected_question_ids - set(replay)
+    client = require_client(args) if missing_selection_ids else None
     output_root = args.output_root.expanduser().resolve()
     records = []
-    for entry in entries:
-        corpus_id = str(entry["question_id"])
+    replay_selections: dict[str, list[str] | str] = dict(replay)
+    progress = tqdm(
+        questions,
+        desc=(
+            f"RepeatMem selector ({baseline['baseline']}, "
+            f"uncached={len(missing_selection_ids)})"
+            if missing_selection_ids
+            else f"RepeatMem cached selection ({baseline['baseline']})"
+        ),
+        unit="query",
+        dynamic_ncols=True,
+        file=sys.stderr,
+    )
+    for question in progress:
+        question_id = str(question["question_id"])
+        corpus_id = str(question["corpus_id"])
         rows = index.rows(corpus_id)
-        if replay is not None:
-            selected = replay[corpus_id]
-            validate_selected_entity_ids({"related_entity_ids": selected}, rows)
-            selection_trace = {
-                "stage": "repeatmem_query_entity_selection",
-                "selector_called": False,
-                "replayed": True,
-                "selection_replay": str(args.selection_replay.resolve()),
-                "selected_entity_ids": selected,
-            }
+        if question_id in replay:
+            replay_selection = replay[question_id]
+            if isinstance(replay_selection, str):
+                evaluation = index.evaluate_expression(
+                    corpus_id=corpus_id,
+                    expression=replay_selection,
+                )
+                selected = list(evaluation.referenced_entity_ids)
+                selected_opaque = list(evaluation.ranked_document_ids)
+                selection_ranking = list(evaluation.ranking_details)
+                selection_expression = evaluation.expression
+                selection_trace = {
+                    "stage": "repeatmem_query_selection_expression",
+                    "selection_language": SELECTION_LANGUAGE,
+                    "selector_called": False,
+                    "replayed": True,
+                    "selection_replay": str(replay_source),
+                    "selection_expression": selection_expression,
+                    "selected_entity_ids": selected,
+                    "referenced_entity_ids": selected,
+                    "positive_entity_ids": list(evaluation.positive_entity_ids),
+                    "negative_entity_ids": list(evaluation.negative_entity_ids),
+                    "truth_cubes": list(evaluation.truth_cubes),
+                    "strict_selected_opaque_document_ids": list(
+                        evaluation.document_ids
+                    ),
+                    "repeatmem_ranking": list(evaluation.ranking_details),
+                    "selected_opaque_document_ids": selected_opaque,
+                }
+            else:
+                selected = replay_selection
+                validate_selected_entity_ids({"related_entity_ids": selected}, rows)
+                selected_opaque = None
+                selection_ranking = None
+                selection_expression = None
+                selection_trace = {
+                    "stage": "repeatmem_query_entity_selection",
+                    "selector_called": False,
+                    "replayed": True,
+                    "legacy_entity_union_replay": True,
+                    "selection_replay": str(replay_source),
+                    "selected_entity_ids": selected,
+                }
         else:
             assert client is not None
             try:
                 selected, selection_trace = index.select(
                     corpus_id=corpus_id,
-                    query=build_question_query(entry),
+                    query=build_question_query(question),
                     client=client,
                     model=args.selector_model,
                     reasoning_effort=args.selector_reasoning_effort,
                     max_completion_tokens=args.selector_max_completion_tokens,
+                    validation_retries=args.selector_validation_retries,
+                )
+                selected_opaque = list(
+                    selection_trace["selected_opaque_document_ids"]
+                )
+                selection_ranking = list(selection_trace["repeatmem_ranking"])
+                selection_expression = str(
+                    selection_trace["selection_expression"]
                 )
             except ValueError as exc:
                 # A malformed selector response must not abort the benchmark.
                 # Selecting no RepeatMem rows makes the augmented condition use
                 # exactly the native baseline retriever's documents.
                 selected = []
+                selected_opaque = []
+                selection_ranking = []
+                selection_expression = "none()"
                 selection_trace = {
-                    "stage": "repeatmem_query_entity_selection",
+                    "stage": "repeatmem_query_selection_expression",
+                    "selection_language": SELECTION_LANGUAGE,
                     "selector_called": True,
+                    "selection_expression": selection_expression,
                     "selected_entity_ids": [],
+                    "referenced_entity_ids": [],
+                    "positive_entity_ids": [],
+                    "negative_entity_ids": [],
+                    "truth_cubes": [],
+                    "strict_selected_opaque_document_ids": [],
+                    "repeatmem_ranking": [],
+                    "selected_opaque_document_ids": [],
                     "fallback": "baseline_retrieval",
                     "error_type": type(exc).__name__,
                     "error": str(exc),
+                    "validation_attempts": getattr(exc, "attempts", []),
                 }
-                print(
-                    f"[selector fallback] {corpus_id}: {type(exc).__name__}: {exc}",
+                tqdm.write(
+                    f"[selector fallback] {question_id}: {type(exc).__name__}: {exc}",
                     file=sys.stderr,
-                    flush=True,
                 )
-        selection_path = output_root / "selections" / f"{corpus_id}.json"
+        selection_path = output_root / "selections" / f"{question_id}.json"
         atomic_write_json(selection_path, selection_trace)
+        replay_selections[question_id] = (
+            selection_expression if selection_expression is not None else list(selected)
+        )
+        if cache_path is not None and question_id in missing_selection_ids:
+            # Checkpoint every newly generated expression so an interrupted run
+            # resumes without paying for completed selector calls again.
+            atomic_write_json(
+                cache_path,
+                selection_cache_payload(replay_selections, provenance),
+            )
         opaque_to_original, order = document_maps(mapping, corpus_id)
-        baseline_ranked = by_corpus[corpus_id]["baseline_ranked_document_ids"]
+        baseline_ranked = by_question[question_id]["baseline_ranked_document_ids"]
         baseline_ids, baseline_trace = compose_retrieval(
             rows=rows,
             selected_entity_ids=[],
@@ -1481,6 +1792,7 @@ def cmd_augment(args: argparse.Namespace) -> int:
             document_order=order,
             baseline_ranked_ids=baseline_ranked,
             top_k=top_k,
+            rrf_kappa=args.rrf_kappa,
         )
         augmented_ids, augmented_trace = compose_retrieval(
             rows=rows,
@@ -1489,25 +1801,37 @@ def cmd_augment(args: argparse.Namespace) -> int:
             document_order=order,
             baseline_ranked_ids=baseline_ranked,
             top_k=top_k,
+            selected_opaque_document_ids=selected_opaque,
+            selection_expression=selection_expression,
+            repeatmem_ranking=selection_ranking,
+            rrf_kappa=args.rrf_kappa,
         )
         records.append(
             {
+                "question_id": question_id,
                 "corpus_id": corpus_id,
                 "baseline": baseline["baseline"],
-                "query": build_question_query(entry),
+                "query": build_question_query(question),
                 "selection_trace": str(selection_path),
                 "conditions": {
                     "baseline": {
                         "document_ids": baseline_ids,
+                        "ranked_document_ids": baseline_trace[
+                            "fused_document_ids_within_budget"
+                        ],
                         "retrieval": baseline_trace,
                     },
                     "baseline_repeatmem": {
                         "document_ids": augmented_ids,
+                        "ranked_document_ids": augmented_trace[
+                            "fused_document_ids_within_budget"
+                        ],
                         "retrieval": augmented_trace,
                     },
                 },
             }
         )
+    replay_path = output_root / "selection-replay.json"
     payload = {
         "schema_version": "repeatmem.comparison-retrieval.v1",
         "created_at": utc_now(),
@@ -1520,15 +1844,26 @@ def cmd_augment(args: argparse.Namespace) -> int:
         "index_sha256": file_hash(args.index),
         "baseline_retrieval": str(args.baseline_retrieval.resolve()),
         "baseline_retrieval_sha256": file_hash(args.baseline_retrieval),
+        "native_retrieval_depth": native_retrieval_depth,
         "top_k": top_k,
-        "selector_model": None if replay is not None else args.selector_model,
+        "selection_language": SELECTION_LANGUAGE,
+        "repeatmem_ranking_policy": "truth_distance_idf",
+        "rrf_kappa": args.rrf_kappa,
+        "selector_model": args.selector_model,
+        "selector_called": bool(missing_selection_ids),
         "selection_replay": (
-            str(args.selection_replay.resolve()) if replay is not None else None
+            str(replay_source) if replay_source is not None else None
         ),
+        "selection_cache": str(cache_path) if cache_path is not None else None,
         "same_final_original_document_budget": True,
+        "generated_selection_replay": str(replay_path),
         "records": records,
     }
     output_root.mkdir(parents=True, exist_ok=True)
+    replay_payload = selection_cache_payload(replay_selections, provenance)
+    atomic_write_json(replay_path, replay_payload)
+    if cache_path is not None:
+        atomic_write_json(cache_path, replay_payload)
     atomic_write_json(output_root / "retrieval.json", payload)
     print(
         json.dumps(
@@ -1581,20 +1916,26 @@ def cmd_answer(args: argparse.Namespace) -> int:
     if retrieval.get("dataset_sha256") != file_hash(dataset_path):
         raise ValueError("Answer dataset hash mismatch")
     dataset = load_dataset(dataset_path)
-    by_id = {str(row["question_id"]): row for row in dataset}
+    by_id = {
+        str(row["question_id"]): row for row in flatten_questions(dataset)
+    }
     client = require_client(args)
     output_root = args.output_root.expanduser().resolve()
     records = []
     for record in retrieval["records"]:
+        question_id = str(record.get("question_id") or record["corpus_id"])
         corpus_id = record["corpus_id"]
-        entry = by_id[corpus_id]
+        entry = by_id[question_id]
         results: dict[str, Any] = {}
         prompt_cache: dict[str, tuple[str, dict[str, Any]]] = {}
         for condition in ("baseline", "baseline_repeatmem"):
             document_ids = record["conditions"][condition]["document_ids"]
+            ranked_document_ids = record["conditions"][condition][
+                "ranked_document_ids"
+            ]
             messages = answer_messages(entry, document_ids)
             prompt_sha = stable_hash(messages)
-            result_path = output_root / condition / corpus_id / "result.json"
+            result_path = output_root / condition / question_id / "result.json"
             if result_path.is_file() and not args.force:
                 cached = load_json(result_path)
                 if (
@@ -1604,6 +1945,7 @@ def cmd_answer(args: argparse.Namespace) -> int:
                     == args.answer_reasoning_effort
                     and cached.get("max_completion_tokens")
                     == args.answer_max_completion_tokens
+                    and cached.get("ranked_document_ids") == ranked_document_ids
                 ):
                     results[condition] = cached
                     prompt_cache[prompt_sha] = (
@@ -1629,6 +1971,7 @@ def cmd_answer(args: argparse.Namespace) -> int:
                 )
                 prompt_cache[prompt_sha] = (prediction, trace)
             result = {
+                "question_id": question_id,
                 "corpus_id": corpus_id,
                 "baseline": retrieval["baseline"],
                 "condition": condition,
@@ -1636,6 +1979,7 @@ def cmd_answer(args: argparse.Namespace) -> int:
                 "reasoning_effort": args.answer_reasoning_effort,
                 "max_completion_tokens": args.answer_max_completion_tokens,
                 "document_ids": document_ids,
+                "ranked_document_ids": ranked_document_ids,
                 "prompt_sha256": prompt_sha,
                 "messages": messages,
                 "prediction": prediction,
@@ -1644,7 +1988,13 @@ def cmd_answer(args: argparse.Namespace) -> int:
             }
             atomic_write_json(result_path, result)
             results[condition] = result
-        records.append({"corpus_id": corpus_id, "conditions": results})
+        records.append(
+            {
+                "question_id": question_id,
+                "corpus_id": corpus_id,
+                "conditions": results,
+            }
+        )
     payload = {
         "schema_version": "repeatmem.answers.v1",
         "created_at": utc_now(),
@@ -1676,12 +2026,22 @@ def retrieval_metrics(
     retrieved_set = set(retrieved)
     oracle_set = set(oracle)
     hits = [value for value in oracle if value in retrieved_set]
+    dcg = sum(
+        1.0 / math.log2(rank + 1)
+        for rank, document_id in enumerate(retrieved[:10], start=1)
+        if document_id in oracle_set
+    )
+    ideal_hits = min(len(oracle), min(10, len(retrieved)))
+    ideal_dcg = sum(
+        1.0 / math.log2(rank + 1) for rank in range(1, ideal_hits + 1)
+    )
     return {
         "oracle_session_ids": oracle,
         "retrieved_session_ids": retrieved,
         "oracle_hits": hits,
         "oracle_misses": [value for value in oracle if value not in retrieved_set],
         "oracle_recall": len(hits) / len(oracle) if oracle else None,
+        "ndcg_at_10": dcg / ideal_dcg if oracle and ideal_dcg else None,
         "oracle_precision": (
             len(hits) / len(retrieved)
             if retrieved
@@ -1706,6 +2066,72 @@ def _memorydata_metrics(memorydata_root: Path):
     return calculate_metrics
 
 
+def _choice_label(value: Any) -> str:
+    text = str(value or "").strip().upper()
+    if text in {"A", "B", "C", "D"}:
+        return text
+    match = re.search(r"(?:^|[^A-Z])([ABCD])(?:[^A-Z]|$)", text)
+    return match.group(1) if match else ""
+
+
+def _beam_rubric_metrics(
+    *,
+    client: OpenAIClient,
+    args: argparse.Namespace,
+    question: dict[str, Any],
+    prediction: str,
+) -> dict[str, Any]:
+    rubric = [str(item) for item in question.get("rubric") or [] if str(item).strip()]
+    judgments = []
+    for criterion in rubric:
+        prompt = (
+            "Question:\n"
+            f"{question.get('question', '')}\n\n"
+            "Rubric criterion:\n"
+            f"{criterion}\n\n"
+            "Response to evaluate:\n"
+            f"{prediction}\n\n"
+            "Judge semantic compliance, including negative constraints. "
+            "Return JSON with score (1.0, 0.5, or 0.0) and reason."
+        )
+        parsed, trace = client.chat_json(
+            stage="beam_rubric_judge",
+            model=args.judge_model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are the BEAM rubric evaluator. Be style-neutral and "
+                        "judge only whether the response answers the question and "
+                        "satisfies the supplied criterion."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            max_completion_tokens=args.judge_max_completion_tokens,
+            reasoning_effort=args.judge_reasoning_effort,
+        )
+        score = float(parsed.get("score"))
+        if score not in (0.0, 0.5, 1.0):
+            raise ValueError(f"Invalid BEAM judge score: {score}")
+        judgments.append(
+            {
+                "criterion": criterion,
+                "score": score,
+                "reason": str(parsed.get("reason") or ""),
+                "trace": trace,
+            }
+        )
+    return {
+        "beam_rubric_score": (
+            statistics.fmean(row["score"] for row in judgments)
+            if judgments
+            else None
+        ),
+        "beam_rubric_judgments": judgments,
+    }
+
+
 def summarize(
     rows: Sequence[dict[str, Any]], condition: str
 ) -> dict[str, Any]:
@@ -1714,7 +2140,8 @@ def summarize(
         {
             name
             for row in subset
-            for name in (row.get("answer_metrics") or {})
+            for name, value in (row.get("answer_metrics") or {}).items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
         }
     )
     summary: dict[str, Any] = {"question_count": len(subset)}
@@ -1736,8 +2163,24 @@ def summarize(
     summary["any_hit_count"] = sum(
         row["retrieval_metrics"]["any_hit"] for row in subset
     )
+    oracle_subset = [
+        row for row in subset
+        if row["retrieval_metrics"].get("oracle_recall") is not None
+    ]
+    summary["mean_ndcg_at_10"] = (
+        statistics.fmean(
+            row["retrieval_metrics"]["ndcg_at_10"] for row in oracle_subset
+        )
+        if oracle_subset
+        else None
+    )
     summary["full_coverage_count"] = sum(
-        row["retrieval_metrics"]["full_coverage"] for row in subset
+        row["retrieval_metrics"]["full_coverage"] for row in oracle_subset
+    )
+    summary["full_coverage_rate"] = (
+        summary["full_coverage_count"] / len(oracle_subset)
+        if oracle_subset
+        else None
     )
     return summary
 
@@ -1750,43 +2193,100 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     if answers.get("dataset_sha256") != file_hash(dataset_path):
         raise ValueError("Evaluation dataset hash mismatch")
     dataset = load_dataset(dataset_path)
-    by_id = {str(row["question_id"]): row for row in dataset}
+    by_id = {
+        str(row["question_id"]): row for row in flatten_questions(dataset)
+    }
     calculate_metrics = _memorydata_metrics(args.memorydata_root)
+    questions = list(by_id.values())
+    judge_client = (
+        require_client(args)
+        if any(
+            str(question.get("benchmark") or "").casefold() == "beam"
+            for question in questions
+        )
+        else None
+    )
     rows = []
     for answer_record in answers["records"]:
+        question_id = str(answer_record.get("question_id") or answer_record["corpus_id"])
         corpus_id = answer_record["corpus_id"]
-        entry = by_id[corpus_id]
+        entry = by_id[question_id]
         conditions = {}
         for condition in ("baseline", "baseline_repeatmem"):
             result = answer_record["conditions"][condition]
+            answer_metrics = calculate_metrics(
+                result["prediction"], entry.get("answer")
+            )
+            benchmark = str(entry.get("benchmark") or "longmemeval").casefold()
+            if benchmark == "membench":
+                answer_metrics["choice_accuracy"] = float(
+                    _choice_label(result["prediction"])
+                    == _choice_label(entry.get("answer"))
+                )
+                answer_metrics["predicted_choice"] = _choice_label(
+                    result["prediction"]
+                )
+            elif benchmark == "beam":
+                assert judge_client is not None
+                answer_metrics.update(
+                    _beam_rubric_metrics(
+                        client=judge_client,
+                        args=args,
+                        question=entry,
+                        prediction=result["prediction"],
+                    )
+                )
+            ranked_document_ids = result.get(
+                "ranked_document_ids", result["document_ids"]
+            )
             conditions[condition] = {
                 "prediction": result["prediction"],
                 "document_ids": result["document_ids"],
+                "ranked_document_ids": ranked_document_ids,
                 "retrieval_metrics": retrieval_metrics(
-                    result["document_ids"], entry.get("answer_session_ids") or []
+                    ranked_document_ids,
+                    entry.get("answer_session_ids") or [],
                 ),
-                "answer_metrics": calculate_metrics(
-                    result["prediction"], entry.get("answer")
-                ),
+                "answer_metrics": answer_metrics,
             }
         rows.append(
             {
+                "question_id": question_id,
                 "corpus_id": corpus_id,
+                "benchmark": str(entry.get("benchmark") or "longmemeval"),
                 "question_type": entry.get("question_type"),
                 "conditions": conditions,
             }
         )
     baseline_f1 = {
-        row["corpus_id"]: row["conditions"]["baseline"]["answer_metrics"]["f1"]
+        row["question_id"]: row["conditions"]["baseline"]["answer_metrics"]["f1"]
         for row in rows
     }
     repeat_f1 = {
-        row["corpus_id"]: row["conditions"]["baseline_repeatmem"]["answer_metrics"][
+        row["question_id"]: row["conditions"]["baseline_repeatmem"]["answer_metrics"][
             "f1"
         ]
         for row in rows
     }
     differences = [repeat_f1[key] - baseline_f1[key] for key in baseline_f1]
+    benchmark_names = {row["benchmark"].casefold() for row in rows}
+    primary_metric = (
+        "choice_accuracy"
+        if benchmark_names == {"membench"}
+        else "beam_rubric_score"
+        if benchmark_names == {"beam"}
+        else "f1"
+    )
+    primary_differences = []
+    for row in rows:
+        baseline_value = row["conditions"]["baseline"]["answer_metrics"].get(
+            primary_metric
+        )
+        repeat_value = row["conditions"]["baseline_repeatmem"][
+            "answer_metrics"
+        ].get(primary_metric)
+        if baseline_value is not None and repeat_value is not None:
+            primary_differences.append(float(repeat_value) - float(baseline_value))
     payload = {
         "schema_version": "repeatmem.evaluation.v1",
         "created_at": utc_now(),
@@ -1810,6 +2310,17 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             "wins": sum(value > 1e-12 for value in differences),
             "ties": sum(abs(value) <= 1e-12 for value in differences),
             "losses": sum(value < -1e-12 for value in differences),
+        },
+        "paired_primary_metric": {
+            "metric": primary_metric,
+            "mean_repeatmem_minus_baseline": (
+                statistics.fmean(primary_differences)
+                if primary_differences
+                else None
+            ),
+            "wins": sum(value > 1e-12 for value in primary_differences),
+            "ties": sum(abs(value) <= 1e-12 for value in primary_differences),
+            "losses": sum(value < -1e-12 for value in primary_differences),
         },
         "per_query": rows,
     }
@@ -1846,13 +2357,30 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--safe-corpus", type=Path, required=True)
     build.add_argument("--artifact-root", type=Path, required=True)
     build.add_argument("--output-index", type=Path, required=True)
-    build.add_argument("--extractor-model", default="gpt-5-nano-2025-08-07")
-    build.add_argument("--extractor-reasoning-effort", default="minimal")
+    build.add_argument(
+        "--key-generator-model",
+        "--extractor-model",
+        dest="extractor_model",
+        default="gpt-5-mini",
+        metavar="MODEL",
+        help="Model used for NER-only key generation",
+    )
+    build.add_argument(
+        "--key-generator-reasoning-effort",
+        "--extractor-reasoning-effort",
+        dest="extractor_reasoning_effort",
+        default="minimal",
+        metavar="EFFORT",
+    )
     build.add_argument("--max-session-chars", type=int, default=12000)
     build.add_argument("--ner-max-completion-tokens", type=int, default=512)
-    build.add_argument("--triple-max-completion-tokens", type=int, default=2048)
-    build.add_argument("--minimum-distinct-documents", type=int, default=2)
-    build.add_argument("--workers", type=int, default=4)
+    build.add_argument(
+        "--minimum-distinct-documents",
+        type=int,
+        default=1,
+        help="Keep phrases seen in at least this many distinct documents",
+    )
+    build.add_argument("--workers", type=int, default=12)
     build.add_argument("--force", action="store_true")
     add_model_connection(build)
     build.set_defaults(func=cmd_build)
@@ -1889,8 +2417,8 @@ def parser() -> argparse.ArgumentParser:
     baseline.add_argument(
         "--workers",
         type=int,
-        default=4,
-        help="Parallel processes for existing-index baseline inference",
+        default=12,
+        help="Parallel processes for baseline inference (default: 12)",
     )
     baseline.add_argument(
         "--index-manifest",
@@ -1898,6 +2426,11 @@ def parser() -> argparse.ArgumentParser:
         help="Reuse native indexes cataloged by build_baseline_indexes.sh",
     )
     baseline.add_argument("--output-root", type=Path, required=True)
+    baseline.add_argument(
+        "--reuse-result",
+        action="store_true",
+        help="Reuse a compatible standardized retrieval.json without native execution",
+    )
     baseline.add_argument("--force", action="store_true")
     baseline.set_defaults(func=cmd_run_baseline)
 
@@ -1909,10 +2442,28 @@ def parser() -> argparse.ArgumentParser:
     augment.add_argument("--baseline-retrieval", type=Path, required=True)
     augment.add_argument("--output-root", type=Path, required=True)
     augment.add_argument("--top-k", type=int)
-    augment.add_argument("--selector-model", default="gpt-5-nano-2025-08-07")
+    augment.add_argument("--selector-model", default="gpt-5-mini")
     augment.add_argument("--selector-reasoning-effort", default="minimal")
     augment.add_argument("--selector-max-completion-tokens", type=int, default=2000)
-    augment.add_argument("--selection-replay", type=Path)
+    augment.add_argument("--selector-validation-retries", type=int, default=1)
+    augment.add_argument(
+        "--rrf-kappa",
+        type=float,
+        default=60.0,
+        help="Reciprocal-rank-fusion constant (default: 60)",
+    )
+    selection_source = augment.add_mutually_exclusive_group()
+    selection_source.add_argument("--selection-replay", type=Path)
+    selection_source.add_argument(
+        "--selection-cache",
+        type=Path,
+        help="Read/write a provenance-validated query selection cache",
+    )
+    augment.add_argument(
+        "--refresh-selection-cache",
+        action="store_true",
+        help="Ignore and replace an existing automatic selection cache",
+    )
     add_model_connection(augment)
     augment.set_defaults(func=cmd_augment)
 
@@ -1932,6 +2483,10 @@ def parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--answers", type=Path, required=True)
     evaluate.add_argument("--memorydata-root", type=Path, default=DEFAULT_MEMORYDATA)
     evaluate.add_argument("--output", type=Path, required=True)
+    evaluate.add_argument("--judge-model", default="gpt-4.1-mini")
+    evaluate.add_argument("--judge-reasoning-effort", default=None)
+    evaluate.add_argument("--judge-max-completion-tokens", type=int, default=512)
+    add_model_connection(evaluate)
     evaluate.set_defaults(func=cmd_evaluate)
     return root
 

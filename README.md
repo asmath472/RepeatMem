@@ -1,35 +1,38 @@
 # RepeatMem
 
 This repository builds a RepeatMem phrase-to-document inverted index over
-LongMemEval sessions and compares A-Mem, Mem0, and LightMem under the same raw
-document budget.
+LongMemEval-S, MemBench, and BEAM conversations and compares A-Mem, Mem0, and
+LightMem under the same raw-document budget. All three benchmarks share the
+same prepare → index → baseline → augment → answer → evaluate pipeline.
 
-1. Process every session chunk independently with HippoRAG's one-shot NER.
-2. Condition a second one-shot OpenIE call on the extracted named entities.
-3. Retain valid `(subject, predicate, object)` triples.
-4. Normalize every subject and object with case folding, punctuation removal,
-   and whitespace folding.
-5. Aggregate exact normalized phrases into document postings and retain phrases
-   observed in at least two distinct documents.
-6. At query time, select index rows with an LLM, expand their postings, and fill
-   unused slots from the native memory system's original top-k results.
+1. Process every session chunk independently with conversational NER key generation.
+2. Keep only key phrases anchored in the target user passage.
+3. Normalize every key with case folding, punctuation removal, and whitespace folding.
+4. Aggregate exact normalized keys into document postings, including keys
+   observed in only one document.
+5. At query time, compile a safe Boolean selection program, rank soft-union
+   candidates by logical distance and IDF, and fuse them with native retrieval by RRF.
 
 Construction performs no semantic entity merge, embedding match, pairwise LLM
 identity verification, or connected-component clustering.
 
 ## 파일
 
-- `src/methods/memconstruct/openie.py`: Active two-stage OpenIE and phrase index construction.
+- `src/methods/memconstruct/openie.py`: Active NER-only key index construction.
 - `src/methods/memconstruct/repeatmem.py`: Former constructor retained for legacy artifact compatibility.
 - `src/methods/meminference/repeatmem.py`: Index selection, posting expansion, and baseline merging.
 - `src/methods/common.py`: Shared schemas, serialization, and corpus/ID mapping.
-- `src/run_longmemeval.py`: Staged LongMemEval command-line harness.
+- `src/run_longmemeval.py`: Shared staged benchmark command-line harness.
+- `src/benchmark_data.py`: MemBench/BEAM normalization and multi-QA runtime adapter.
+- `src/prepare_benchmark.py`: Benchmark normalization CLI.
+- `bash/run_benchmark.sh`: One-command LongMemEval-S/MemBench/BEAM entry point.
 - `src/build_baseline_indexes.py`: Native baseline index catalog and build-only harness.
 - `bash/build_baseline_indexes.sh`: Configurable entry point for existing and missing indexes.
 - `src/examples/run_live_example.py`: Small live API construction and inference example.
 - `data/repeatmem_live_example/input.json`: Short example adapted from LongMemEval case `5a4f22c0`.
 
-`MemoryData`는 읽고 실행할 뿐 수정하지 않는다. baseline은 각 구현의 adapter를 그대로 사용하는 `MemoryData/main.py`를 명시적인 subprocess로 실행한다. 공통 Vector RAG로 대체하지 않는다.
+`MemoryData`는 읽고 실행할 뿐 수정하지 않는다. baseline은 각 구현의 native
+adapter와 저장 형식을 그대로 호출하며 공통 Vector RAG로 대체하지 않는다.
 
 ## 설치와 설정
 
@@ -45,9 +48,82 @@ export OPENAI_API_KEY='...'
 cd "$RM_ROOT"
 ```
 
+MemBench와 BEAM은 로컬 JSON을 직접 읽으므로 benchmark 저장소 자체를 package로 설치할 필요는 없다. 기본 경로가 다르면 `BENCHMARK_ROOT`, `MEMBENCH_INPUT`, `BEAM_INPUT` 중 하나를 지정한다.
+
 다른 환경을 쓰면 최소한 `openai`, `PyYAML`, `numpy`, `scikit-learn`과 선택한 A-Mem/Mem0/LightMem의 MemoryData 의존성을 설치해야 한다. API 키 이름은 기본적으로 `OPENAI_API_KEY`이며, 모델 단계마다 `--api-key-env`와 `--base-url`을 지정할 수 있다. 비밀값은 산출물의 명령 기록에 넣지 않는다.
 
 먼저 소량으로 확인하려면 아래 `prepare` 명령에 `--limit 3`을 추가한다. 이후 모든 단계는 그때 생성된 동일한 `safe-corpus.json`, `mapping.json`, dataset selection을 사용해야 한다.
+
+## Benchmark 선택과 통합 실행
+
+원본 benchmark 저장소의 기본 위치는
+`/mnt/disk1/shan/AgentMemoryBench`이다. 아래 명령은 원본을 수정하지 않고
+`OUT/input/dataset.json`으로 정규화한 뒤 LongMemEval과 동일한 6단계를
+실행한다.
+
+```bash
+cd /mnt/disk1/shan/RepeatMem
+export OPENAI_API_KEY='...'
+
+# MemBench: LIMIT 단위는 trajectory(= corpus, 기본 0은 전체)
+BENCHMARK=membench MEMBENCH_AGENT_VIEW=FirstAgent MEMBENCH_SLICE=simple \
+  MEMBENCH_BRANCHES=roles LIMIT=3 BASELINES='a_mem mem0 lightmem' \
+  bash bash/run_benchmark.sh
+
+# BEAM: LIMIT 단위는 conversation; 각 conversation의 probing QA는 모두 평가
+BENCHMARK=beam BEAM_SCALE=100K LIMIT=1 BASELINES='a_mem mem0 lightmem' \
+  bash bash/run_benchmark.sh
+
+# BEAM retrieval only: answer 생성과 judge 평가는 실행하지 않음
+BENCHMARK=beam BEAM_SCALE=100K LIMIT=0 BASELINES=lightmem TOP_K=20 \
+  RETRIEVAL_ONLY=1 OUT=artifacts/beam/100K-all-k20 \
+  bash bash/run_benchmark.sh
+
+# 기존 LongMemEval-S도 같은 entry point로 실행 가능
+BENCHMARK=longmemeval LIMIT=3 BASELINES='a_mem mem0 lightmem' \
+  bash bash/run_benchmark.sh
+
+```
+
+MemBench 옵션은 `MEMBENCH_AGENT_VIEW=FirstAgent|ThirdAgent`,
+`MEMBENCH_SLICE`(예: `simple`, `noisy`, `knowledge_update`)와
+쉼표로 구분한 `MEMBENCH_BRANCHES`이다. branch를 비우면 해당 JSON의 모든
+branch를 사용한다. `MEMBENCH_INPUT`으로 파일을 직접 지정할 수도 있다.
+
+BEAM 옵션은 로컬 데이터의 `BEAM_SCALE=100K|500K|1M|10M`,
+`BEAM_CONVERSATION_IDS=1,2,...`, `BEAM_INPUT`이다. 하나의 conversation은
+하나의 baseline/RepeatMem index를 공유하고 그 안의 여러 probing question은
+독립된 query와 결과로 기록된다. 따라서 index를 질문 수만큼 중복 구축하지 않는다.
+`RETRIEVAL_ONLY=1`을 지정하면 prepare, RepeatMem index build, native baseline
+retrieval, RepeatMem augmentation까지만 실행하고 answer 및 judge 단계를 생략한다.
+`WORKERS` 기본값은 12이며, API rate limit이나 메모리 제약이 있으면 실행 시
+`WORKERS=4`처럼 낮출 수 있다. Selector 표현식 검증 실패 시 기본적으로 한 번
+자동 수정을 요청하며 `SELECTOR_VALIDATION_RETRIES=0|1|2`로 횟수를 조정한다.
+`run_benchmark.sh`는 기본적으로 같은 dataset, safe corpus, mapping, top-k로 만든
+`baseline/<name>/retrieval.json`을 검증한 뒤 재사용한다. 강제로 baseline을 다시
+실행하려면 `REUSE_BASELINE_RESULTS=0`을 지정한다. 한 실행에서 baseline이 여러
+개면 baseline-independent `OUT/selection-cache.json`을 질문마다 원자적으로
+checkpoint하고 모든 baseline과 재실행에서 재사용한다. 따라서 같은 query/index/
+selector 설정에 대해서는 selector LLM을 한 번만 호출한다. 데이터, index, selector
+설정이 바뀌면 provenance 검증이 실패하며, `REFRESH_SELECTION_CACHE=1`로
+명시적으로 다시 생성할 수 있다. 동률 정렬은 baseline별 rank로 각각 다시
+계산한다. schema-valid NER key 응답 cache도 재사용한다.
+
+LongMemEval-S는 기존 `BASELINE_INDEX_MANIFEST`를 기본 사용한다. MemBench와
+BEAM은 아직 manifest가 없으므로 빈 값으로 실행되며, 각 native baseline이
+`OUT/baseline/<name>/native` 아래에서 index를 구축하거나 동일 normalized dataset hash의 검증된 cache를
+재사용한다. 미리 만든 manifest가 생기면 `BASELINE_INDEX_MANIFEST=/path/manifest.json`
+으로 같은 실행 경로에 연결할 수 있다. 정규화만 확인하려면 다음을 실행한다.
+
+```bash
+"$RM_PY" src/prepare_benchmark.py --benchmark membench \
+  --agent-view FirstAgent --slice simple --branches roles --limit 3 \
+  --output /tmp/membench.json
+
+"$RM_PY" src/prepare_benchmark.py --benchmark beam \
+  --beam-scale 100K --conversation-ids 1 --limit 1 \
+  --output /tmp/beam.json
+```
 
 ## 전체 실행
 
@@ -134,18 +210,17 @@ LongMemEval의 `session_segments`가 있으면 각 `neutral_source_id`를 `conta
   --safe-corpus "$OUT/prepared/safe-corpus.json" \
   --artifact-root "$OUT/index-build" \
   --output-index "$OUT/repeatmem-index.json" \
-  --extractor-model gpt-5-nano-2025-08-07 \
+  --key-generator-model gpt-5-mini \
   --ner-max-completion-tokens 512 \
-  --triple-max-completion-tokens 2048 \
-  --minimum-distinct-documents 2 \
+  --minimum-distinct-documents 1 \
   --workers 4
 ```
 
-Each chunk makes one NER call and one NER-conditioned triple call. Valid
-responses are cached by the complete request hash. An invalid schema is tried
+Each chunk makes one NER key-generation call and no triple call. Valid responses
+are cached by the complete request hash. An invalid schema is tried
 at most three times; after the third failure, the context is cached as skipped
 with an empty stage result and construction continues. Skip details are stored
-in each corpus `build_report.json`. Pass `--force` to make new OpenIE calls.
+in each corpus `build_report.json`. Pass `--force` to make new NER calls.
 
 The RepeatMem-only wall time is printed after this stage and stored as
 `construction_duration_seconds` in `index-build/construction_manifest.json`.
@@ -203,6 +278,16 @@ completion-token budget. Retry counts are not exposed as run options.
 
 ### 4. RepeatMem 보강
 
+Selector는 `repeatmem.selection-expression.v2` DSL의 Boolean 프로그램을
+생성한다. 문법은 `key(id)`, `and`, `or`, `not`, 괄호, `none()`으로 제한되며,
+전용 AST parser가 처리하므로 Python 코드는 실행되지 않는다. 문법 또는 key ID가
+잘못되면 한 번 repair를 요청하고, 그래도 실패한 질문만 native 결과로 fallback한다.
+
+프로그램을 truth cube `(required keys, forbidden keys)` 집합으로 변환한다. 각 cube의
+required posting 합집합을 후보로 사용하고, required key가 없는 cube는 forbidden
+posting의 corpus complement를 사용한다. 후보는 가장 가까운 satisfying assignment까지의
+Hamming distance 오름차순, matched required key의 IDF 합 내림차순으로 정렬한다.
+
 ```bash
 for BASELINE in a_mem mem0 lightmem; do
   "$RM_PY" src/run_longmemeval.py augment \
@@ -213,21 +298,18 @@ for BASELINE in a_mem mem0 lightmem; do
     --baseline-retrieval "$OUT/baseline/$BASELINE/retrieval.json" \
     --output-root "$OUT/comparison/$BASELINE" \
     --top-k 10 \
-    --selector-model gpt-5-nano-2025-08-07
+    --selector-model gpt-5-mini
 done
 ```
 
-각 질문의 완전한 query→entity 호출 trace는 `comparison/<baseline>/selections/<question_id>.json`, 두 retrieval 조건은 `comparison/<baseline>/retrieval.json`에 저장된다. `--selection-replay /path/selections.json`은 고정응답 회귀 테스트나 명시적 재현용이며 live LLM 선택 실험을 뜻하지 않는다.
+각 질문의 완전한 query→entity trace는 `comparison/<baseline>/selections/<question_id>.json`, 두 retrieval 조건은 `comparison/<baseline>/retrieval.json`에 저장된다. 자동 캐시는 `OUT/selection-cache.json`에 질문별로 즉시 checkpoint되므로 중단 후 재실행해도 완료된 selector 호출을 반복하지 않는다. baseline별 `comparison/<baseline>/selection-replay.json`도 재현용 snapshot으로 남는다. `--selection-replay`는 외부의 고정 replay를 명시적으로 주입할 때 사용한다.
 
-결합 정책은 기존 RepeatMem 실행 코드와 같다.
-
-1. 선택된 entity row 순서와 posting 순서로 연결 원문 세션을 수집한다.
-2. 중복을 제거하고 최대 top-k까지만 RepeatMem 세션을 우선 배정한다.
-3. baseline의 원래 top-k 내부 결과만 순위 순으로 보충한다. top-k 아래 결과는 쓰지 않는다.
-4. 다시 중복 제거하고 예산을 자른 뒤, 답변 모델에 넘길 때 원문 코퍼스 순서로 정렬한다.
-5. 엔티티가 선택되지 않거나 posting이 비면 같은 baseline top-k가 그대로 fallback이다.
-
-RepeatMem posting이 예산 때문에 제외된 문서, baseline이 실제로 채운 문서, 중복 수, budget 준수, 최종 정렬 결과가 모두 retrieval trace에 남는다.
+결합은 native 전체 순위와 RepeatMem 전체 순위에 동일 가중치 RRF를 적용한다.
+기본 상수는 `kappa=60`이며 한 목록에 없는 문서는 그 목록에서 0을 기여한다.
+최종 예산은 `min(FINAL_TOP_K, native unique document 수)`이고 기본
+`FINAL_TOP_K=10`이다. fusion을 끝낸 뒤 예산을 자르며, 답변 모델에 넘길 때만
+선택된 원문 세션을 corpus 순서로 정렬한다. ranked 결과와 answer-context 순서는
+각각 trace에 보존된다. `RRF_KAPPA`와 `FINAL_TOP_K`로 기본값을 바꿀 수 있다.
 
 ### 5. 같은 모델로 답변 생성
 
@@ -258,18 +340,25 @@ for BASELINE in a_mem mem0 lightmem; do
 done
 ```
 
-평가는 이 단계에서만 정답과 `answer_session_ids`를 읽는다. 답변 점수는 MemoryData의 `utils.eval_other_utils.calculate_metrics`를 사용하며, 원문 세션 oracle recall/precision/full coverage도 함께 기록한다. 출력에는 baseline과 baseline+RepeatMem의 집계, 질문별 paired 결과, F1 win/tie/loss가 있다.
+평가는 이 단계에서만 정답과 `answer_session_ids`를 읽는다. 모든 benchmark에
+MemoryData의 일반 답변 metric과 원문 document oracle
+recall/precision/full coverage를 기록한다. 여기에 MemBench는 예측에서 단일
+A–D label을 추출한 `choice_accuracy`를, BEAM은 원본의 각 rubric criterion을
+0/0.5/1로 판정해 평균한 `beam_rubric_score`를 추가한다. BEAM judge 모델은
+`JUDGE_MODEL`(기본 `gpt-4.1-mini`)로 바꿀 수 있다. 출력의
+`paired_primary_metric`은 LongMemEval의 F1, MemBench의 choice accuracy,
+BEAM의 rubric score에 대한 baseline+RepeatMem minus baseline 및
+win/tie/loss를 담는다.
 
 ## 구축 산출물
 
 `index-build/<question_id>/`에 다음을 저장한다.
 
-- `openie/ner/`: Per-chunk NER requests, responses, and traces.
-- `openie/triples/`: Per-chunk NER-conditioned triple requests, responses, and traces.
-- `openie_results.json`: Parsed NER entities and valid triples per chunk.
-- `phrase_occurrences.json`: Every normalized phrase and its retention decision.
-- `inverted_index.json`: Phrase rows retained by the distinct-document rule.
-- `build_report.json`: Counts and NER/triple cache hits.
+- `ner/`: Per-chunk NER key requests, responses, and traces.
+- `ner_results.json`: Parsed and target-anchored NER keys per chunk.
+- `entity_occurrences.json`: Every normalized key and its retention decision.
+- `inverted_index.json`: NER key rows retained by the distinct-document rule.
+- `build_report.json`: Key counts, rejected unanchored keys, and NER cache hits.
 
 루트의 `construction_manifest.json`과 `repeatmem-index.json`은 안전 코퍼스 hash와 모델 설정을 보존한다. 원문과 모델 입출력이 산출물에 포함되므로 저장 위치의 접근 권한을 별도로 관리해야 한다.
 
@@ -289,14 +378,15 @@ opaque ID별 날짜 또는 user text가 다르면 변환을 거부한다. 이름
 
 ## 원본 구현과의 차이 및 제한
 
-- The active constructor adopts HippoRAG's two-stage NER-conditioned OpenIE prompt structure.
-- The phrase index after OpenIE is a RepeatMem rule: exact normalized subject/object aggregation with a two-document minimum.
-- The index represents repeated entity phrases; it does not claim full entity resolution across aliases or ambiguous names.
+- The active constructor uses one conversational NER key-generation call and makes no triple call.
+- The index aggregates exact normalized target-anchored NER phrases with a one-document minimum.
+- The index includes both one-off and repeated entity phrases; it does not claim full entity resolution across aliases or ambiguous names.
 - Construction input schemas exclude questions, answers, oracle IDs, assistant turns, and original session IDs.
 - The final retrieval budget unit in LongMemEval is one original haystack session.
-- baseline adapter를 다시 구현하지 않는다. MemoryData의 공개 CLI와 설정 복사본을 사용하고 native provenance를 필수로 검증한다. provenance가 없는 과거 결과는 가져오지 않는다.
+- MemBench의 retrieval document는 memory step 하나이고 BEAM은 인접 user/assistant turn pair 하나다. 원본 MemBench FirstAgent의 범위 밖 `target_step_id`는 `unmapped_target_step_ids`에 남기며 oracle recall의 분모에는 넣을 수 없다.
+- baseline adapter를 다시 구현하지 않는다. MemoryData의 native adapter와 초기화 함수를 사용하고 native provenance를 필수로 검증한다. provenance가 없는 과거 결과는 가져오지 않는다.
 - A-Mem의 한 memory 결과가 여러 source ID를 가리키면 그 group을 원문 세션으로 펼친 뒤 deduplicate한다. 이 때문에 native memory 항목 수와 최종 원문 세션 수는 1:1이 아닐 수 있다.
-- API 오류, 인증 실패, 잘못된 JSON, 누락된 판정은 조용히 다른 검색이나 빈 선택으로 대체하지 않는다. 실패한 단계의 기존 정상 캐시는 다음 실행에서 재사용할 수 있다.
+- API/인증 오류는 실행을 실패시킨다. 단, query→entity selector 응답만 schema가 잘못되면 해당 질문의 RepeatMem 선택을 비우고 native baseline retrieval을 그대로 사용한 뒤 다음 질문으로 진행하며, 오류와 fallback을 selection trace에 기록한다.
 - 답변 평가는 MemoryData의 현재 metric 구현에 의존한다. 완전 독립 배포를 원하면 해당 metric과 각 baseline 의존성을 별도로 고정해야 한다.
 
 ## 검증
@@ -305,14 +395,15 @@ opaque ID별 날짜 또는 user text가 다르면 변환을 거부한다. 이름
 cd /mnt/disk1/shan/RepeatMem
 /mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python -m unittest discover -s src -v
 /mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python -m py_compile \
-  src/run_longmemeval.py src/examples/run_live_example.py \
-  src/methods/common.py src/methods/memconstruct/openie.py \
+  src/run_longmemeval.py src/benchmark_data.py src/prepare_benchmark.py \
+  src/examples/run_live_example.py src/methods/common.py \
+  src/methods/memconstruct/openie.py \
   src/methods/meminference/repeatmem.py
 ```
 
-Unit tests cover two-stage OpenIE, exact phrase normalization and aggregation,
+Unit tests cover NER-only key generation, exact phrase normalization and aggregation,
 cache reuse, query selection, all baseline provenance formats, ID mapping,
-budgeted merge order, fallback behavior, and raw-session-only answer prompts.
+truth-cube ranking, RRF fusion, matched budgets, fallback behavior, and raw-session-only answer prompts.
 The separate live example below uses actual model responses rather than fixtures.
 
 ## Live API example
@@ -323,8 +414,8 @@ utterance from that case. Original session IDs, assistant utterances, oracle
 labels, and the reference answer are excluded. The demonstration baseline is a
 manual ranking that misses the updated company document.
 
-The run bypasses OpenIE caches by default, so NER, triple extraction, and query
-selection all use live model responses. It does not use scripted model outputs.
+The run bypasses NER caches by default, so key generation and query selection
+use live model responses. It does not use scripted model outputs.
 
 ```bash
 cd /mnt/disk1/shan/RepeatMem
@@ -334,8 +425,8 @@ export OPENAI_API_KEY='...'
 
 The input is `data/repeatmem_live_example/input.json`. Inspect the full model
 outputs, index rows, selected rows, and merged documents under
-`artifacts/longmemeval_openie_example/`. Set `USE_CACHE=1` to reuse validated
-OpenIE responses after the first live run.
+`artifacts/longmemeval_ner_example/`. Set `USE_CACHE=1` to reuse validated NER
+responses after the first live run.
 
 ## Full LongMemEval harness
 
@@ -359,6 +450,6 @@ LIMIT=0 BASELINES='a_mem mem0 lightmem' \
   ./bash/run_longmemeval.sh
 ```
 
-Rerunning the same command reuses validated OpenIE, native query, selection, and
+Rerunning the same command reuses validated NER keys, native query, selection, and
 answer artifacts. Complete any `incomplete` native indexes and regenerate the
 manifest before starting a full run.

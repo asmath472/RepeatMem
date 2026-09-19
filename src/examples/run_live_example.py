@@ -26,17 +26,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-root",
         type=Path,
-        default=root / "artifacts" / "longmemeval_openie_example",
+        default=root / "artifacts" / "longmemeval_ner_example",
     )
-    parser.add_argument("--openie-model", default="gpt-5-nano-2025-08-07")
-    parser.add_argument("--selector-model", default="gpt-5-nano-2025-08-07")
+    parser.add_argument(
+        "--key-generator-model",
+        "--openie-model",
+        dest="key_generator_model",
+        default="gpt-5-mini",
+    )
+    parser.add_argument("--selector-model", default="gpt-5-mini")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--base-url")
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Ignore OpenIE caches and make new API calls.",
+        help="Ignore NER key caches and make new API calls.",
     )
     return parser.parse_args()
 
@@ -55,7 +60,7 @@ def main() -> int:
     output_root = args.output_root.expanduser().resolve()
     client = OpenAIClient(api_key=api_key, base_url=args.base_url, retries=3)
     config = BuildConfig(
-        extractor_model=args.openie_model,
+        extractor_model=args.key_generator_model,
         extractor_reasoning_effort="minimal",
         workers=args.workers,
     )
@@ -90,17 +95,23 @@ def main() -> int:
         document_order={value: index for index, value in enumerate(document_ids)},
         baseline_ranked_ids=payload["baseline_ranked_document_ids"],
         top_k=int(payload["top_k"]),
+        selected_opaque_document_ids=selection_trace[
+            "selected_opaque_document_ids"
+        ],
+        selection_expression=selection_trace["selection_expression"],
+        repeatmem_ranking=selection_trace["repeatmem_ranking"],
     )
     by_id = {str(row["document_id"]): row for row in documents}
     result = {
         "input": str(args.input.resolve()),
         "source": payload.get("source"),
-        "openie_model": args.openie_model,
+        "key_generator_model": args.key_generator_model,
         "selector_model": args.selector_model,
         "build_report": build_report,
         "index_rows": index.rows(corpus_id),
         "query": payload["query"],
         "selected_entity_ids": selected_ids,
+        "selection_expression": selection_trace["selection_expression"],
         "selection_trace": selection_trace,
         "baseline_ranked_document_ids": payload["baseline_ranked_document_ids"],
         "baseline_provenance": payload.get("baseline_provenance"),

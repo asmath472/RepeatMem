@@ -27,7 +27,7 @@ from pathlib import Path
 import sys
 import time
 
-from methods.memconstruct.openie import session_chunks
+from methods.memconstruct.openie import OPENIE_PROTOCOL, session_chunks
 
 
 def format_duration(seconds: float) -> str:
@@ -75,20 +75,27 @@ rows = []
 for position, (corpus_id, documents) in enumerate(corpora.items(), 1):
     expected = sum(len(session_chunks(document, 12_000)) for document in documents)
     corpus_root = artifact_root / corpus_id
-    ner_root = corpus_root / "openie" / "ner"
-    triple_root = corpus_root / "openie" / "triples"
+    ner_root = corpus_root / "ner"
     ner = len(list(ner_root.glob("chunk_*.json"))) if ner_root.is_dir() else 0
-    triples = len(list(triple_root.glob("chunk_*.json"))) if triple_root.is_dir() else 0
     report = corpus_root / "build_report.json"
+    complete = False
+    if report.is_file():
+        try:
+            report_payload = json.loads(report.read_text())
+            complete = (
+                report_payload.get("key_generation_protocol") == OPENIE_PROTOCOL
+                and report_payload.get("triple_calls") == 0
+            )
+        except (OSError, json.JSONDecodeError):
+            pass
     rows.append(
         {
             "position": position,
             "id": corpus_id,
             "expected": expected,
             "ner": min(ner, expected),
-            "triples": min(triples, expected),
-            "complete": report.is_file(),
-            "completed_at": report.stat().st_mtime if report.is_file() else None,
+            "complete": complete,
+            "completed_at": report.stat().st_mtime if complete else None,
         }
     )
 
@@ -96,17 +103,29 @@ total_corpora = len(rows)
 complete_rows = [row for row in rows if row["complete"]]
 active_rows = [
     row for row in rows
-    if (row["ner"] or row["triples"]) and not row["complete"]
+    if row["ner"] and not row["complete"]
 ]
-total_work = 2 * sum(row["expected"] for row in rows)
+total_work = sum(row["expected"] for row in rows)
 done_work = sum(
-    2 * row["expected"]
+    row["expected"]
     if row["complete"]
-    else row["ner"] + row["triples"]
+    else row["ner"]
     for row in rows
 )
 progress = 100 * done_work / total_work if total_work else 100.0
 processes = matching_processes(artifact_root)
+index = out / "repeatmem-index.json"
+current_index = False
+if index.is_file():
+    try:
+        index_payload = json.loads(index.read_text())
+        current_index = (
+            (index_payload.get("construction_policy") or {}).get(
+                "key_generation_protocol"
+            ) == OPENIE_PROTOCOL
+        )
+    except (OSError, json.JSONDecodeError):
+        pass
 
 now = time.time()
 stamp = dt.datetime.fromtimestamp(now).astimezone()
@@ -117,7 +136,7 @@ if processes:
         for pid, elapsed, state in processes
     )
     print(f"State: running - {process_text}")
-elif (out / "repeatmem-index.json").is_file():
+elif current_index:
     print("State: RepeatMem index complete")
 else:
     print("State: no matching build process (incomplete or stopped)")
@@ -126,12 +145,11 @@ print(
     f"Corpora: {len(complete_rows)}/{total_corpora} complete "
     f"({100 * len(complete_rows) / total_corpora:.2f}%)"
 )
-print(f"NER + triple stages: {done_work}/{total_work} complete ({progress:.2f}%)")
+print(f"NER key stage: {done_work}/{total_work} complete ({progress:.2f}%)")
 for row in active_rows:
     print(
         f"Current: {row['position']}/{total_corpora} {row['id']} - "
-        f"NER {row['ner']}/{row['expected']}, "
-        f"triples {row['triples']}/{row['expected']}"
+        f"NER keys {row['ner']}/{row['expected']}"
     )
 
 # Estimate throughput from the most recent completed corpora. This remains useful
@@ -140,7 +158,7 @@ recent = complete_rows[-21:]
 rate = 0.0
 if len(recent) >= 2:
     interval = recent[-1]["completed_at"] - recent[0]["completed_at"]
-    interval_work = 2 * sum(row["expected"] for row in recent[1:])
+    interval_work = sum(row["expected"] for row in recent[1:])
     if interval > 0:
         rate = interval_work / interval
 elif processes:
@@ -149,14 +167,12 @@ elif processes:
         started_at = now - elapsed
         new_work = 0
         for row in rows:
-            corpus_root = artifact_root / row["id"] / "openie"
-            for stage in ("ner", "triples"):
-                stage_root = corpus_root / stage
-                if stage_root.is_dir():
-                    new_work += sum(
-                        path.stat().st_mtime >= started_at
-                        for path in stage_root.glob("chunk_*.json")
-                    )
+            stage_root = artifact_root / row["id"] / "ner"
+            if stage_root.is_dir():
+                new_work += sum(
+                    path.stat().st_mtime >= started_at
+                    for path in stage_root.glob("chunk_*.json")
+                )
         rate = new_work / elapsed
 
 remaining_work = max(0, total_work - done_work)
@@ -171,6 +187,5 @@ elif rate > 0 and processes:
 else:
     print("Estimated remaining: unavailable")
 
-index = out / "repeatmem-index.json"
-print(f"Final index: {index if index.is_file() else 'pending'}")
+print(f"Final index: {index if current_index else 'pending'}")
 PY

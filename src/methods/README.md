@@ -12,18 +12,16 @@ from methods.memconstruct import BuildConfig, RepeatIndexBuilder, build_index_pa
 ```
 
 `RepeatIndexBuilder.build_corpus(corpus_id, documents)` applies a specified
-two-call protocol to every session chunk independently:
+one-call protocol to every session chunk independently:
 
-1. One-shot named-entity recognition produces `named_entities[]`.
-2. A one-shot triple prompt receives the chunk and those entities and produces
-   `(subject, predicate, object)` triples.
-3. Triple subjects and objects are case-folded, punctuation is replaced with
-   spaces, and whitespace is collapsed.
-4. Exact normalized strings are aggregated into document postings. A row is
-   retained only when it occurs in at least two distinct documents by default.
+1. Conversational NER produces target-anchored retrieval phrases in `named_entities[]`.
+2. Phrases are case-folded, punctuation is replaced with spaces, and whitespace
+   is collapsed.
+3. Exact normalized strings are aggregated into dated document postings. A row
+   is retained when it occurs in at least one distinct document by default.
 
 There is no embedding candidate stage, semantic entity merge, connected-component
-clustering, or LLM finalization. Raw and parsed OpenIE outputs, normalization
+clustering, triple extraction, or LLM finalization. Raw and parsed NER outputs, normalization
 audit rows, the inverted index, and cache traces are persisted. Invalid response
 schemas are retried and are never saved as valid caches.
 
@@ -34,13 +32,17 @@ from methods.meminference import RepeatIndex, compose_retrieval
 ```
 
 `RepeatIndex.load(path)` loads and validates the saved index.
-`index.select(...)` selects entity IDs for a query using the model client.
-`compose_retrieval(...)` expands postings, maps opaque IDs to original document
-IDs, prioritizes RepeatMem documents, fills remaining slots from baseline top-k,
-and returns chronological document IDs with a retrieval trace.
+`index.select(...)` asks the model for a safe Python-like selection expression.
+`selection_expression.py` parses only `key()`, `and`, `or`, `not`, parentheses,
+and `none()` without Python `eval` or `exec`. It solves the program into truth
+cubes, forms the paper's soft-union candidate set, and ranks candidates by exact
+truth-set Hamming distance and required-key IDF. `compose_retrieval(...)` maps
+opaque documents to original IDs and applies equal-weight RRF with default
+`kappa=60`. Fusion is truncated to the matched native budget; ranked retrieval
+and chronological answer-context IDs are both retained in the trace.
 
 The LongMemEval runner resolves these IDs to raw session content when generating
-answers. OpenIE phrases and triples guide retrieval but are not substituted for
+answers. NER keys guide retrieval but are not substituted for
 the raw answer context.
 
 ## Shared code and integration
