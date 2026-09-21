@@ -51,7 +51,7 @@ the raw answer context.
 and LongMemEval corpus preparation and ID mapping utilities. Neither inference
 nor shared utilities import the construction implementation.
 
-`src/run_longmemeval.py` orchestrates both packages and retains its existing CLI.
+`src/experiments/run_longmemeval.py` orchestrates both packages and retains its existing CLI.
 All method imports now use `methods.*` directly; there is no top-level method
 re-export module.
 Run the existing regression suite from the repository root:

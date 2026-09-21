@@ -99,7 +99,8 @@ fi
 SAFE_CORPUS="$OUT/prepared/safe-corpus.json"
 MAPPING="$OUT/prepared/mapping.json"
 INDEX="$OUT/repeatmem-index.json"
-RUNNER="$RM_ROOT/src/run_longmemeval.py"
+RUNNER="$RM_ROOT/src/experiments/run_longmemeval.py"
+RUNNER_MODULE="experiments.run_longmemeval"
 
 printf 'Questions: %s (0 = full dataset)\nbaseline: %s\nOutput directory: %s\n' "$LIMIT" "$BASELINES" "$OUT"
 if [[ "$RETRIEVAL_ONLY" == "1" ]]; then
@@ -122,7 +123,7 @@ if [[ "$REUSE_BASELINE_RESULTS" == "1" ]]; then
 fi
 
 printf '\n[1/6] Prepare data\n'
-"$RM_PY" "$RUNNER" prepare \
+PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" prepare \
   --dataset "$DATA" \
   --safe-corpus "$SAFE_CORPUS" \
   --mapping "$MAPPING" \
@@ -133,7 +134,7 @@ printf '\n[1/6] Prepare data\n'
 printf '\n[2/6] Build the RepeatMem index\n'
 repeatmem_build_started=$SECONDS
 repeatmem_build_status=0
-"$RM_PY" "$RUNNER" build-index \
+PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" build-index \
   --safe-corpus "$SAFE_CORPUS" \
   --artifact-root "$OUT/index-build" \
   --output-index "$INDEX" \
@@ -164,7 +165,7 @@ else
 fi
 for baseline in "${baseline_list[@]}"; do
   printf '\n[3/6] %s: Run the native baseline\n' "$baseline"
-  "$RM_PY" "$RUNNER" run-baseline \
+  PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" run-baseline \
     --baseline "$baseline" \
     --dataset "$DATA" \
     --safe-corpus "$SAFE_CORPUS" \
@@ -180,7 +181,7 @@ for baseline in "${baseline_list[@]}"; do
 
   # Fuse the full native and RepeatMem rankings before applying the final cutoff.
   printf '\n[4/6] %s: Augment retrieval with RepeatMem\n' "$baseline"
-  "$RM_PY" "$RUNNER" augment \
+  PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" augment \
     --dataset "$DATA" \
     --safe-corpus "$SAFE_CORPUS" \
     --mapping "$MAPPING" \
@@ -205,7 +206,7 @@ for baseline in "${baseline_list[@]}"; do
 
   # Use the same answer model for baseline and baseline + RepeatMem conditions.
   printf '\n[5/6] %s: Generate answers for both conditions\n' "$baseline"
-  "$RM_PY" "$RUNNER" answer \
+  PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" answer \
     --dataset "$DATA" \
     --retrieval "$OUT/comparison/$baseline/retrieval.json" \
     --output-root "$OUT/answers/$baseline" \
@@ -213,7 +214,7 @@ for baseline in "${baseline_list[@]}"; do
     --answer-reasoning-effort medium
 
   printf '\n[6/6] %s: Evaluate answer and retrieval performance\n' "$baseline"
-  "$RM_PY" "$RUNNER" evaluate \
+  PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" evaluate \
     --dataset "$DATA" \
     --answers "$OUT/answers/$baseline/answers.json" \
     --memorydata-root "$MD_ROOT" \

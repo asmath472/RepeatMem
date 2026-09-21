@@ -6,8 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
-# fusion algorithm import
-from src.methods.meminference.fusion_algorithms import reciprocal_rank_fusion
+from .fusion_algorithms import reciprocal_rank_fusion
 
 from ..common import (
     SCHEMA_VERSION,

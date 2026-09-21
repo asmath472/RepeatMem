@@ -73,7 +73,7 @@ esac
 
 mkdir -p "$(dirname -- "$NORMALIZED_DATA")"
 printf 'Normalize benchmark: %s\n' "$BENCHMARK"
-"$RM_PY" "$RM_ROOT/src/prepare_benchmark.py" "${normalize[@]}"
+PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m experiments.prepare_benchmark "${normalize[@]}"
 
 # The adapter already applied LIMIT. An empty manifest makes the baseline
 # implementation construct/reuse indexes below this benchmark output tree.

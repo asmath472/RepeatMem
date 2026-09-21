@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-from benchmark_data import load_beam, load_membench, write_normalized
+from .benchmark_data import load_beam, load_membench, write_normalized
 
 
 DEFAULT_ROOT = Path("/mnt/disk1/shan/AgentMemoryBench")
