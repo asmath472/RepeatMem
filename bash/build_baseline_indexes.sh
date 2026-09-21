@@ -43,7 +43,8 @@ A_MEM_RESULT_JSON="${A_MEM_RESULT_JSON:-$MD_ARTIFACT_ROOT/outputs/gpt-5-nano/a_m
 MEM0_RESULT_JSON="${MEM0_RESULT_JSON:-$MD_ARTIFACT_ROOT/outputs/gpt-5-nano/mem0/LongMemEval/$RESULT_NAME}"
 LIGHTMEM_RESULT_JSON="${LIGHTMEM_RESULT_JSON:-$MD_ARTIFACT_ROOT/outputs/gpt-5-nano/lightmem/LongMemEval/$RESULT_NAME}"
 
-RUNNER="$RM_ROOT/src/build_baseline_indexes.py"
+RUNNER="$RM_ROOT/src/experiments/build_baseline_indexes.py"
+RUNNER_MODULE="experiments.build_baseline_indexes"
 MANIFEST="$OUT/manifest.json"
 
 [[ "$ACTION" == "catalog" || "$ACTION" == "build" ]] || {
@@ -115,7 +116,7 @@ if [[ "$ACTION" == "build" ]]; then
     [[ "$DRY_RUN" == "0" ]] || options+=(--dry-run)
     [[ "$REBUILD_INCOMPLETE" == "0" ]] || options+=(--rebuild-incomplete)
     [[ "$FORCE" == "0" ]] || options+=(--force)
-    "$RM_PY" "$RUNNER" build "${options[@]}"
+    PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" build "${options[@]}"
   done
 fi
 
@@ -126,4 +127,4 @@ for baseline in "${catalog_baseline_list[@]}"; do
   catalog_options+=(--index-root "$baseline=$index_root")
   [[ ! -f "$result_json" ]] || catalog_options+=(--result-json "$baseline=$result_json")
 done
-"$RM_PY" "$RUNNER" catalog "${catalog_options[@]}"
+PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" catalog "${catalog_options[@]}"

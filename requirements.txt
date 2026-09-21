@@ -1,0 +1,12 @@
+# RepeatMem harness and downstream-QA Batch tools
+openai>=1.0.0
+tqdm>=4.66.0
+
+# RepeatMem construction and native MemoryData baseline runtime
+numpy>=1.24.0
+PyYAML>=6.0.0
+scikit-learn>=1.3.0
+
+# A-Mem, Mem0, and LightMem are installed from the separate MemoryData
+# environment/repository; install their implementation-specific dependencies
+# there before running the native baselines.

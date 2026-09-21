@@ -12,7 +12,7 @@ from typing import Any
 from methods.common import atomic_write_json, load_json, validate_safe_corpus
 from methods.memconstruct import BuildConfig, RepeatIndexBuilder, build_index_payload
 from methods.meminference import RepeatIndex, compose_retrieval
-from run_longmemeval import OpenAIClient
+from experiments.run_longmemeval import OpenAIClient
 
 
 def parse_args() -> argparse.Namespace:

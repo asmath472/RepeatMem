@@ -25,12 +25,12 @@ from typing import Any, Sequence
 
 from tqdm.auto import tqdm
 
-from benchmark_data import (
+from .benchmark_data import (
     flatten_questions,
     format_question_query,
     memorydata_runtime,
 )
-from mem0_compat import install_mem0_response_compatibility
+from .mem0_compat import install_mem0_response_compatibility
 from methods.common import (
     atomic_write_json,
     dedupe,
@@ -871,7 +871,7 @@ def _baseline_inference_process_entry(
         if state["baseline"] == "a_mem" and state.get(
             "install_a_mem_embedding_compatibility", True
         ):
-            from build_baseline_indexes import (
+            from .build_baseline_indexes import (
                 _install_a_mem_embedding_compatibility,
             )
 

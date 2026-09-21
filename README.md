@@ -22,12 +22,28 @@ identity verification, or connected-component clustering.
 - `src/methods/memconstruct/repeatmem.py`: Former constructor retained for legacy artifact compatibility.
 - `src/methods/meminference/repeatmem.py`: Index selection, posting expansion, and baseline merging.
 - `src/methods/common.py`: Shared schemas, serialization, and corpus/ID mapping.
-- `src/run_longmemeval.py`: Shared staged benchmark command-line harness.
-- `src/benchmark_data.py`: MemBench/BEAM normalization and multi-QA runtime adapter.
-- `src/prepare_benchmark.py`: Benchmark normalization CLI.
+- `src/experiments/run_longmemeval.py`: Shared staged benchmark command-line harness.
+- `src/experiments/benchmark_data.py`: MemBench/BEAM normalization and multi-QA runtime adapter.
+- `src/experiments/prepare_benchmark.py`: Benchmark normalization CLI.
 - `bash/run_benchmark.sh`: One-command LongMemEval-S/MemBench/BEAM entry point.
-- `src/build_baseline_indexes.py`: Native baseline index catalog and build-only harness.
+- `src/experiments/build_baseline_indexes.py`: Native baseline index catalog and build-only harness.
+- `src/experiments/mem0_compat.py`: Runtime compatibility handling for Mem0 structured responses.
 - `bash/build_baseline_indexes.sh`: Configurable entry point for existing and missing indexes.
+- `src/experiments/exp1_retrieval/evaluate.py`: Standalone retrieval-only evaluator.
+- `src/experiments/exp1_retrieval/fuse.py`: Raw native/RepeatMem ranking RRF fusion.
+- `src/experiments/exp1_retrieval/report.py`: Markdown table renderer for retrieval metrics.
+- `bash/Exp1_retrieval_evalaute.sh`: Batch retrieval evaluation for saved artifacts.
+- `bash/Exp1_retrieval_fusion.sh`: Batch RRF fusion for saved raw artifacts.
+- `src/experiments/exp2_downstreamQA/openAI_batch_request_pose.py`: GPT-5-mini Batch JSONL and manifest generator.
+- `bash/Exp2_downstreamQA_batch_pose.sh`: Generate native and RRF-fused downstream-QA request files.
+- `src/experiments/exp2_downstreamQA/openAI_batch_request_download.py`: Download Batch output and join it to a manifest.
+- `bash/Exp2_downstreamQA_batch_download.sh`: Download all locally recorded submitted Batches.
+- `src/experiments/exp2_downstreamQA/openAI_batch_judge_pose.py`: Pairwise native-vs-RRF LLM-as-a-Judge Batch generator.
+- `src/experiments/exp2_downstreamQA/openAI_batch_judge_download.py`: Download and parse judge verdict Batches.
+- `bash/Exp2_downstreamQA_judge_pose.sh`: Create or submit all pairwise judge Batches.
+- `bash/Exp2_downstreamQA_judge_download.sh`: Download all locally recorded judge Batches.
+- `src/experiments/exp2_downstreamQA/evaluate_reference_f1.py`: Reference-answer F1 evaluator for downloaded answers.
+- `bash/Exp2_downstreamQA_f1_report.sh`: Render native-vs-RRF reference F1 table.
 - `src/examples/run_live_example.py`: Small live API construction and inference example.
 - `data/repeatmem_live_example/input.json`: Short example adapted from LongMemEval case `5a4f22c0`.
 
@@ -37,6 +53,12 @@ adapter와 저장 형식을 그대로 호출하며 공통 Vector RAG로 대체�
 ## 설치와 설정
 
 Python 3.10 이상과 OpenAI 호환 API가 필요하다. 이 환경에서는 MemoryData용 환경에 필요한 패키지와 세 baseline 의존성이 설치되어 있다.
+
+공통 RepeatMem 및 OpenAI Batch 도구 의존성은 repository root에서 다음으로 설치할 수 있다.
+
+```bash
+python3 -m pip install -r requirements.txt
+```
 
 ```bash
 RM_ROOT=/mnt/disk1/shan/RepeatMem
@@ -96,6 +118,44 @@ BEAM 옵션은 로컬 데이터의 `BEAM_SCALE=100K|500K|1M|10M`,
 독립된 query와 결과로 기록된다. 따라서 index를 질문 수만큼 중복 구축하지 않는다.
 `RETRIEVAL_ONLY=1`을 지정하면 prepare, RepeatMem index build, native baseline
 retrieval, RepeatMem augmentation까지만 실행하고 answer 및 judge 단계를 생략한다.
+
+## 저장된 retrieval 결과만 재평가
+
+답변 생성이나 API 호출 없이 이미 만든 `fusion/<baseline>/retrieval.json`을
+평가하려면 아래 standalone evaluator를 사용한다. 정답 oracle은 normalized dataset의
+`answer_session_ids`이고, 각 cutoff의 macro Recall, nDCG, full coverage(FC)를
+baseline과 baseline+RepeatMem 조건별로 기록한다.
+
+```bash
+python3 src/experiments/exp1_retrieval/evaluate.py \
+  --retrieval artifacts/longmemeval/fusion/mem0/retrieval.json \
+  --output artifacts/retrieval-evaluation/longmemeval/mem0.json \
+  --k 1 5 10
+```
+
+`--dataset`을 생략하면 retrieval artifact에 저장된 dataset 경로를 사용하며, hash가
+맞지 않으면 중단한다. 과거 artifact를 다른 dataset 파일로 진단해야 할 때만
+`--allow-dataset-hash-mismatch`를 사용한다.
+
+먼저 raw `comparison/<baseline>/retrieval.json`을 equal-weight RRF로 fusion한다.
+
+```bash
+bash bash/Exp1_retrieval_fusion.sh
+```
+
+세 benchmark와 A-Mem/Mem0/LightMem의 기존 산출물을 fusion한 뒤 평가하려면 다음을
+실행한다. 이 스크립트는 fusion 단계를 먼저 실행하고,
+`artifacts/{longmemeval,membench,beam}` 아래의 모든 fusion 결과를 찾아
+`artifacts/retrieval-evaluation/`에 같은 benchmark/run 구조로 결과를 쓴다.
+
+```bash
+bash bash/Exp1_retrieval_evalaute.sh
+```
+
+다른 artifact 위치는 두 script 모두 `ARTIFACT_ROOT=/path/to/artifacts`로 바꿀 수 있다. 기본 cutoff는
+`1, 5, 10`이며, 다른 cutoff가 필요하면 evaluator bash의 `--k 1 5 10` 줄을 바꾼다.
+실행 후에는 `artifacts/retrieval-evaluation/summary.md`에 baseline과 RRF fusion의
+R@10, nDCG@10, FC@10 백분율 비교 표도 저장된다.
 `WORKERS` 기본값은 12이며, API rate limit이나 메모리 제약이 있으면 실행 시
 `WORKERS=4`처럼 낮출 수 있다. Selector 표현식 검증 실패 시 기본적으로 한 번
 자동 수정을 요청하며 `SELECTOR_VALIDATION_RETRIES=0|1|2`로 횟수를 조정한다.
@@ -116,11 +176,11 @@ BEAM은 아직 manifest가 없으므로 빈 값으로 실행되며, 각 native b
 으로 같은 실행 경로에 연결할 수 있다. 정규화만 확인하려면 다음을 실행한다.
 
 ```bash
-"$RM_PY" src/prepare_benchmark.py --benchmark membench \
+PYTHONPATH=src "$RM_PY" -m experiments.prepare_benchmark --benchmark membench \
   --agent-view FirstAgent --slice simple --branches roles --limit 3 \
   --output /tmp/membench.json
 
-"$RM_PY" src/prepare_benchmark.py --benchmark beam \
+PYTHONPATH=src "$RM_PY" -m experiments.prepare_benchmark --benchmark beam \
   --beam-scale 100K --conversation-ids 1 --limit 1 \
   --output /tmp/beam.json
 ```
@@ -183,7 +243,7 @@ answer generation.
 ### 1. 구축용 안전 코퍼스와 ID 매핑
 
 ```bash
-"$RM_PY" src/run_longmemeval.py prepare \
+PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval prepare \
   --dataset "$DATA" \
   --safe-corpus "$OUT/prepared/safe-corpus.json" \
   --mapping "$OUT/prepared/mapping.json" \
@@ -206,7 +266,7 @@ LongMemEval의 `session_segments`가 있으면 각 `neutral_source_id`를 `conta
 ### 2. RepeatMem 역색인 구축
 
 ```bash
-"$RM_PY" src/run_longmemeval.py build-index \
+PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval build-index \
   --safe-corpus "$OUT/prepared/safe-corpus.json" \
   --artifact-root "$OUT/index-build" \
   --output-index "$OUT/repeatmem-index.json" \
@@ -232,7 +292,7 @@ completion-token budget. Retry counts are not exposed as run options.
 세 조건 모두 같은 `DATA`, 준비 파일, `--top-k`, question-date query 정책을 사용한다. 예시는 최종 원문 세션 예산 10이다.
 
 ```bash
-"$RM_PY" src/run_longmemeval.py run-baseline \
+PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval run-baseline \
   --baseline a_mem \
   --dataset "$DATA" \
   --safe-corpus "$OUT/prepared/safe-corpus.json" \
@@ -241,7 +301,7 @@ completion-token budget. Retry counts are not exposed as run options.
   --memorydata-root "$MD_ROOT" --python "$RM_PY" --top-k 10 \
   --output-root "$OUT/baseline/a_mem"
 
-"$RM_PY" src/run_longmemeval.py run-baseline \
+PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval run-baseline \
   --baseline mem0 \
   --dataset "$DATA" \
   --safe-corpus "$OUT/prepared/safe-corpus.json" \
@@ -250,7 +310,7 @@ completion-token budget. Retry counts are not exposed as run options.
   --memorydata-root "$MD_ROOT" --python "$RM_PY" --top-k 10 \
   --output-root "$OUT/baseline/mem0"
 
-"$RM_PY" src/run_longmemeval.py run-baseline \
+PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval run-baseline \
   --baseline lightmem \
   --dataset "$DATA" \
   --safe-corpus "$OUT/prepared/safe-corpus.json" \
@@ -265,7 +325,7 @@ completion-token budget. Retry counts are not exposed as run options.
 이미 생성된 MemoryData 결과를 재사용하려면 다음처럼 엄격하게 가져온다.
 
 ```bash
-"$RM_PY" src/run_longmemeval.py import-baseline \
+PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval import-baseline \
   --baseline a_mem \
   --dataset "$DATA" \
   --safe-corpus "$OUT/prepared/safe-corpus.json" \
@@ -290,7 +350,7 @@ Hamming distance 오름차순, matched required key의 IDF 합 내림차순으�
 
 ```bash
 for BASELINE in a_mem mem0 lightmem; do
-  "$RM_PY" src/run_longmemeval.py augment \
+  PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval augment \
     --dataset "$DATA" \
     --safe-corpus "$OUT/prepared/safe-corpus.json" \
     --mapping "$OUT/prepared/mapping.json" \
@@ -315,7 +375,7 @@ done
 
 ```bash
 for BASELINE in a_mem mem0 lightmem; do
-  "$RM_PY" src/run_longmemeval.py answer \
+  PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval answer \
     --dataset "$DATA" \
     --retrieval "$OUT/comparison/$BASELINE/retrieval.json" \
     --output-root "$OUT/answers/$BASELINE" \
@@ -332,7 +392,7 @@ MemoryData native baseline 실행 과정이 자체 답변을 만들 수 있으�
 
 ```bash
 for BASELINE in a_mem mem0 lightmem; do
-  "$RM_PY" src/run_longmemeval.py evaluate \
+  PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval evaluate \
     --dataset "$DATA" \
     --answers "$OUT/answers/$BASELINE/answers.json" \
     --memorydata-root "$MD_ROOT" \
@@ -367,7 +427,7 @@ win/tie/loss를 담는다.
 MemoryData가 만든 기존 `repetative_memory_*.json`을 변환할 수 있다. 같은 question ID만으로는 충분하지 않으므로, 그 구축에 실제 사용된 opaque corpus를 반드시 함께 검증한다.
 
 ```bash
-"$RM_PY" src/run_longmemeval.py import-legacy-index \
+PYTHONPATH=src "$RM_PY" -m experiments.run_longmemeval import-legacy-index \
   --safe-corpus "$OUT/prepared/safe-corpus.json" \
   --legacy-index "$MD_ROOT/benchmark/longmemeval/repetative_memory_medium10c_auto_blind.json" \
   --legacy-opaque-corpus "$MD_ROOT/benchmark/longmemeval/repetative_memory_medium10c_sessions_opaque.json" \
@@ -395,7 +455,7 @@ opaque ID별 날짜 또는 user text가 다르면 변환을 거부한다. 이름
 cd /mnt/disk1/shan/RepeatMem
 /mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python -m unittest discover -s src -v
 /mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python -m py_compile \
-  src/run_longmemeval.py src/benchmark_data.py src/prepare_benchmark.py \
+  src/experiments/run_longmemeval.py src/experiments/benchmark_data.py src/experiments/prepare_benchmark.py \
   src/examples/run_live_example.py src/methods/common.py \
   src/methods/memconstruct/openie.py \
   src/methods/meminference/repeatmem.py
