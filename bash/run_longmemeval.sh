@@ -13,6 +13,11 @@
 #   OUT=/path/to/output ANSWER_MODEL=gpt-5-mini bash bash/run_longmemeval.sh
 # Retrieval only (no answer generation or judge calls):
 #   RETRIEVAL_ONLY=1 TOP_K=20 bash bash/run_longmemeval.sh
+# vLLM for RepeatMem construction and query-program generation:
+#   LLM_PROVIDER=vllm LLM_BASE_URL=http://localhost:8000/v1 \
+#   LLM_API_KEY_ENV=VLLM_API_KEY VLLM_API_KEY=token \
+#   KEY_GENERATOR_MODEL=Qwen/Qwen3-8B SELECTOR_MODEL=Qwen/Qwen3-8B \
+#   RETRIEVAL_ONLY=1 REUSE_BASELINE_RESULTS=1 bash bash/run_longmemeval.sh
 #
 # This script makes live API calls and stops on the first failure.
 # Index construction reuses valid caches when inputs and settings match.
@@ -47,6 +52,14 @@ SELECTOR_MODEL="${SELECTOR_MODEL:-gpt-5-mini}"
 SELECTOR_VALIDATION_RETRIES="${SELECTOR_VALIDATION_RETRIES:-1}"
 ANSWER_MODEL="${ANSWER_MODEL:-gpt-5-mini}"
 JUDGE_MODEL="${JUDGE_MODEL:-gpt-4.1-mini}"
+# Override these independently when native baselines use an OpenAI-compatible
+# open-weight model service (for example, vLLM).
+A_MEM_AGENT_CONFIG="${A_MEM_AGENT_CONFIG:-$MD_ROOT/config/gpt5_nano/a_mem.yaml}"
+MEM0_AGENT_CONFIG="${MEM0_AGENT_CONFIG:-$MD_ROOT/config/gpt5_nano/mem0.yaml}"
+LIGHTMEM_AGENT_CONFIG="${LIGHTMEM_AGENT_CONFIG:-$MD_ROOT/config/gpt5_nano/lightmem.yaml}"
+LLM_PROVIDER="${LLM_PROVIDER:-openai}"
+LLM_BASE_URL="${LLM_BASE_URL:-}"
+LLM_API_KEY_ENV="${LLM_API_KEY_ENV:-OPENAI_API_KEY}"
 
 # Use separate default output directories for smoke and full runs.
 if [[ "$LIMIT" == "0" ]]; then
@@ -63,7 +76,18 @@ fi
 [[ "$RETRIEVAL_ONLY" =~ ^(0|1)$ ]] || { echo 'RETRIEVAL_ONLY must be 0 or 1.' >&2; exit 1; }
 [[ "$REUSE_BASELINE_RESULTS" =~ ^(0|1)$ ]] || { echo 'REUSE_BASELINE_RESULTS must be 0 or 1.' >&2; exit 1; }
 [[ "$REFRESH_SELECTION_CACHE" =~ ^(0|1)$ ]] || { echo 'REFRESH_SELECTION_CACHE must be 0 or 1.' >&2; exit 1; }
-[[ -n "${OPENAI_API_KEY:-}" ]] || { echo 'Set OPENAI_API_KEY before running this script.' >&2; exit 1; }
+case "$LLM_PROVIDER" in
+  openai|vllm) ;;
+  *) echo 'LLM_PROVIDER must be openai or vllm.' >&2; exit 1 ;;
+esac
+[[ -n "${!LLM_API_KEY_ENV:-}" ]] || {
+  echo "Set $LLM_API_KEY_ENV before running this script." >&2
+  exit 1
+}
+if [[ "$LLM_PROVIDER" == "vllm" && -z "$LLM_BASE_URL" ]]; then
+  echo 'Set LLM_BASE_URL to the vLLM OpenAI-compatible endpoint (for example, http://localhost:8000/v1).' >&2
+  exit 1
+fi
 [[ -x "$RM_PY" ]] || { echo "Python executable is missing or not executable: $RM_PY" >&2; exit 1; }
 [[ -f "$DATA" ]] || { echo "Dataset file not found: $DATA" >&2; exit 1; }
 [[ -f "$MD_ROOT/main.py" ]] || { echo "MemoryData main.py not found: $MD_ROOT" >&2; exit 1; }
@@ -80,11 +104,13 @@ read -r -a baseline_list <<< "$BASELINES"
 [[ ${#baseline_list[@]} -gt 0 ]] || { echo 'Specify at least one baseline.' >&2; exit 1; }
 for baseline in "${baseline_list[@]}"; do
   case "$baseline" in
-    a_mem|mem0|lightmem) ;;
+    a_mem) baseline_config="$A_MEM_AGENT_CONFIG" ;;
+    mem0) baseline_config="$MEM0_AGENT_CONFIG" ;;
+    lightmem) baseline_config="$LIGHTMEM_AGENT_CONFIG" ;;
     *) echo "Unsupported baseline: $baseline" >&2; exit 1 ;;
   esac
-  [[ -f "$MD_ROOT/config/gpt5_nano/$baseline.yaml" ]] || {
-    echo "Baseline configuration file not found: $baseline" >&2
+  [[ -f "$baseline_config" ]] || {
+    echo "Baseline configuration file not found: $baseline_config" >&2
     exit 1
   }
 done
@@ -112,6 +138,10 @@ fi
 prepare_options=()
 baseline_index_options=()
 baseline_cache_options=()
+model_connection_options=(--llm-provider "$LLM_PROVIDER" --api-key-env "$LLM_API_KEY_ENV")
+if [[ -n "$LLM_BASE_URL" ]]; then
+  model_connection_options+=(--base-url "$LLM_BASE_URL")
+fi
 if [[ "$LIMIT" != "0" ]]; then
   prepare_options+=(--limit "$LIMIT")
 fi
@@ -139,7 +169,8 @@ PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE
   --artifact-root "$OUT/index-build" \
   --output-index "$INDEX" \
   --key-generator-model "$KEY_GENERATOR_MODEL" \
-  --workers "$WORKERS" || repeatmem_build_status=$?
+  --workers "$WORKERS" \
+  "${model_connection_options[@]}" || repeatmem_build_status=$?
 repeatmem_build_seconds=$((SECONDS - repeatmem_build_started))
 printf '[2/6] RepeatMem build wall time: %02d:%02d:%02d (%d seconds)\n' \
   "$((repeatmem_build_seconds / 3600))" \
@@ -164,13 +195,18 @@ else
   fi
 fi
 for baseline in "${baseline_list[@]}"; do
+  case "$baseline" in
+    a_mem) baseline_config="$A_MEM_AGENT_CONFIG" ;;
+    mem0) baseline_config="$MEM0_AGENT_CONFIG" ;;
+    lightmem) baseline_config="$LIGHTMEM_AGENT_CONFIG" ;;
+  esac
   printf '\n[3/6] %s: Run the native baseline\n' "$baseline"
   PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" run-baseline \
     --baseline "$baseline" \
     --dataset "$DATA" \
     --safe-corpus "$SAFE_CORPUS" \
     --mapping "$MAPPING" \
-    --agent-config "$MD_ROOT/config/gpt5_nano/$baseline.yaml" \
+    --agent-config "$baseline_config" \
     --memorydata-root "$MD_ROOT" \
     --python "$RM_PY" \
     --top-k "$TOP_K" \
@@ -192,7 +228,8 @@ for baseline in "${baseline_list[@]}"; do
     --rrf-kappa "$RRF_KAPPA" \
     --selector-model "$SELECTOR_MODEL" \
     --selector-validation-retries "$SELECTOR_VALIDATION_RETRIES" \
-    "${selection_options[@]}"
+    "${selection_options[@]}" \
+    "${model_connection_options[@]}"
 
   if [[ -z "$SELECTION_REPLAY" && "$REFRESH_SELECTION_CACHE" == "1" ]]; then
     # Refresh once. Later baselines in this run must consume the newly written

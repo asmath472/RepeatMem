@@ -17,8 +17,10 @@ import os
 import re
 import statistics
 import sys
+import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from multiprocessing.connection import wait as wait_for_connections
 from pathlib import Path
 from typing import Any, Sequence
@@ -64,6 +66,13 @@ DEFAULT_PYTHON = Path("/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python")
 BASELINES = ("a_mem", "mem0", "lightmem")
 BASELINE_AGENT_MARKERS = {"a_mem": "a_mem", "mem0": "mem0", "lightmem": "lightmem"}
 _BASELINE_INFERENCE_WORKER_STATE: dict[str, Any] = {}
+FULL_SCAN_SYSTEM = """You are a high-recall memory retrieval judge. Examine the one memory
+session supplied by the user against the question. Score how useful this session is for
+answering the question, including multi-hop evidence and date constraints. Do not assume
+other sessions exist. Return JSON only: {\"relevance_score\": 0|1|2|3|4,
+\"is_relevant\": true|false, \"rationale\": \"brief evidence-based reason\"}.
+Score 4 for direct answer evidence, 3 for strong necessary supporting evidence, 2 for
+plausibly useful evidence, 1 for weak topical overlap, and 0 for no useful evidence."""
 ANSWER_SYSTEM = """You answer questions using only the retrieved conversation sessions.
 Integrate evidence across sessions, preserve entity identity and conditions, compare dates when
 needed, and deduplicate repeated facts. If the retrieved sessions are insufficient, say so
@@ -102,7 +111,12 @@ class OpenAIClient:
     """Small OpenAI-compatible client with complete request/response traces."""
 
     def __init__(
-        self, *, api_key: str, base_url: str | None = None, retries: int = 3
+        self,
+        *,
+        api_key: str,
+        base_url: str | None = None,
+        retries: int = 3,
+        provider: str = "openai",
     ) -> None:
         try:
             from openai import OpenAI
@@ -110,7 +124,13 @@ class OpenAIClient:
             raise RuntimeError(
                 "The openai package is required; use the MemoryData Python environment."
             ) from exc
+        if provider not in {"openai", "vllm"}:
+            raise ValueError(f"Unsupported LLM provider: {provider}")
+        if provider == "vllm" and not base_url:
+            raise ValueError("--base-url is required when --llm-provider vllm")
         self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.provider = provider
+        self.base_url = base_url
         self.retries = max(0, retries)
 
     @staticmethod
@@ -162,7 +182,10 @@ class OpenAIClient:
             "model": model,
             "messages": messages,
         }
-        if reasoning_effort:
+        # vLLM's OpenAI-compatible API does not universally accept OpenAI's
+        # reasoning_effort parameter. The served model's chat template controls
+        # reasoning behavior instead.
+        if reasoning_effort and self.provider == "openai":
             request["reasoning_effort"] = reasoning_effort
         if json_mode:
             request["response_format"] = {"type": "json_object"}
@@ -171,9 +194,12 @@ class OpenAIClient:
         current_max_completion_tokens = max_completion_tokens
         retry_cap = max(max_completion_tokens, 32768)
         for attempt in range(self.retries + 1):
+            token_limit_field = (
+                "max_tokens" if self.provider == "vllm" else "max_completion_tokens"
+            )
             attempt_request = {
                 **request,
-                "max_completion_tokens": current_max_completion_tokens,
+                token_limit_field: current_max_completion_tokens,
             }
             started = time.time()
             try:
@@ -187,6 +213,8 @@ class OpenAIClient:
                 trace = {
                     "stage": stage,
                     "model": model,
+                    "llm_provider": self.provider,
+                    "base_url": self.base_url,
                     "messages": messages,
                     "request_sha256": stable_hash(attempt_request),
                     "requested_max_completion_tokens": max_completion_tokens,
@@ -263,7 +291,12 @@ def require_client(args: argparse.Namespace) -> OpenAIClient:
     key = str(os.environ.get(args.api_key_env) or "").strip()
     if not key:
         raise SystemExit(f"{args.api_key_env} is not set")
-    return OpenAIClient(api_key=key, base_url=args.base_url, retries=2)
+    return OpenAIClient(
+        api_key=key,
+        base_url=args.base_url,
+        retries=2,
+        provider=args.llm_provider,
+    )
 
 
 def load_dataset(path: Path) -> list[dict[str, Any]]:
@@ -370,6 +403,279 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     }
     atomic_write_json(args.manifest, manifest)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    return 0
+
+
+
+def _full_scan_documents(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Render every raw session in one corpus; no construction-time index is used."""
+    corpus_id = str(entry["question_id"])
+    sessions = entry.get("haystack_sessions") or []
+    session_ids = entry.get("haystack_session_ids") or []
+    dates = entry.get("haystack_dates") or []
+    if not (len(sessions) == len(session_ids) == len(dates)):
+        raise ValueError(f"Session field length mismatch: {corpus_id}")
+    documents = []
+    for index, (turns, session_id, date) in enumerate(zip(sessions, session_ids, dates)):
+        document_id = str(session_id)
+        documents.append(
+            {
+                "document_id": document_id,
+                "date": str(date),
+                "order": index,
+                "text": render_session(document_id, str(date), turns or []),
+            }
+        )
+    if not documents:
+        raise ValueError(f"Full-Scan corpus has no sessions: {corpus_id}")
+    return documents
+
+
+def _full_scan_score_document(
+    *,
+    client: OpenAIClient,
+    model: str,
+    query: str,
+    document: dict[str, Any],
+    reasoning_effort: str | None,
+    max_completion_tokens: int,
+) -> dict[str, Any]:
+    result, trace = client.chat_json(
+        stage="full_scan_document_relevance",
+        model=model,
+        messages=[
+            {"role": "system", "content": FULL_SCAN_SYSTEM},
+            {
+                "role": "user",
+                "content": f"{query}\n\nMemory session to examine:\n{document['text']}",
+            },
+        ],
+        max_completion_tokens=max_completion_tokens,
+        reasoning_effort=reasoning_effort,
+    )
+    raw_score = result.get("relevance_score", result.get("score", 0))
+    try:
+        score = float(raw_score)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Full-Scan response has invalid relevance_score: {raw_score!r}"
+        ) from exc
+    if not math.isfinite(score):
+        raise ValueError("Full-Scan relevance_score must be finite")
+    score = max(0.0, min(4.0, score))
+    # Raw session text is already represented in the benchmark input. Keep the
+    # trace auditable without duplicating it once per query in output artifacts.
+    trace.pop("messages", None)
+    return {
+        "document_id": document["document_id"],
+        "date": document["date"],
+        "order": document["order"],
+        "relevance_score": score,
+        "is_relevant": bool(result.get("is_relevant", score >= 2.0)),
+        "rationale": str(result.get("rationale") or ""),
+        "trace": trace,
+    }
+
+
+def _full_scan_checkpoint_matches(
+    payload: dict[str, Any], *, fingerprint: str, question_id: str
+) -> bool:
+    return (
+        payload.get("schema_version") == "repeatmem.full-scan-checkpoint.v1"
+        and payload.get("fingerprint") == fingerprint
+        and payload.get("question_id") == question_id
+        and isinstance(payload.get("record"), dict)
+    )
+
+
+def cmd_full_scan(args: argparse.Namespace) -> int:
+    """LLM-score every raw memory session at query time, with zero construction."""
+    if args.reuse_result and args.force:
+        raise ValueError("--reuse-result cannot be combined with --force")
+    dataset_path = args.dataset.expanduser().resolve()
+    safe_path = args.safe_corpus.expanduser().resolve()
+    mapping_path = args.mapping.expanduser().resolve()
+    output_root = args.output_root.expanduser().resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
+    output_path = output_root / "retrieval.json"
+    entries, safe, mapping = entries_for_mapping(
+        dataset_path=dataset_path, safe_path=safe_path, mapping_path=mapping_path
+    )
+    questions = flatten_questions(entries)
+    fingerprint = stable_hash(
+        {
+            "method": "full_scan_llm_v1",
+            "dataset_sha256": file_hash(dataset_path),
+            "safe_corpus_sha256": stable_hash(safe),
+            "mapping_sha256": file_hash(mapping_path),
+            "model": args.model,
+            "llm_provider": args.llm_provider,
+            "base_url": args.base_url,
+            "top_k": args.top_k,
+            "reasoning_effort": args.reasoning_effort,
+            "max_completion_tokens": args.max_completion_tokens,
+        }
+    )
+    if args.reuse_result and output_path.is_file():
+        existing = load_json(output_path)
+        if (
+            existing.get("schema_version") == "repeatmem.baseline-retrieval.v1"
+            and existing.get("baseline") == "full_scan"
+            and existing.get("full_scan_fingerprint") == fingerprint
+        ):
+            print(f"[full-scan cache] hit {output_path}", flush=True)
+            return 0
+
+    # Validate credentials before spending work. The per-thread clients below
+    # avoid sharing a transport across concurrent document scans.
+    require_client(args)
+    key = str(os.environ[args.api_key_env])
+    checkpoint_root = output_root / "checkpoints"
+    checkpoint_root.mkdir(parents=True, exist_ok=True)
+    records_by_question: dict[str, dict[str, Any]] = {}
+    for question in questions:
+        question_id = str(question["question_id"])
+        checkpoint_path = checkpoint_root / f"{question_id}.json"
+        if not args.force and checkpoint_path.is_file():
+            try:
+                checkpoint = load_json(checkpoint_path)
+            except (OSError, json.JSONDecodeError, ValueError):
+                checkpoint = {}
+            if _full_scan_checkpoint_matches(
+                checkpoint, fingerprint=fingerprint, question_id=question_id
+            ):
+                records_by_question[question_id] = checkpoint["record"]
+
+    pending = [question for question in questions if str(question["question_id"]) not in records_by_question]
+    print(
+        f"[full-scan] queries={len(questions)} cached={len(records_by_question)} "
+        f"pending={len(pending)} document-workers={args.workers}",
+        flush=True,
+    )
+    started = time.monotonic()
+    for query_index, question in enumerate(pending, 1):
+        question_id = str(question["question_id"])
+        corpus_id = str(question["corpus_id"])
+        entry = next(entry for entry in entries if str(entry["question_id"]) == corpus_id)
+        documents = _full_scan_documents(entry)
+        query = build_question_query(question)
+        thread_local = threading.local()
+
+        def score(document: dict[str, Any]) -> dict[str, Any]:
+            client = getattr(thread_local, "client", None)
+            if client is None:
+                client = OpenAIClient(
+                    api_key=key,
+                    base_url=args.base_url,
+                    retries=2,
+                    provider=args.llm_provider,
+                )
+                thread_local.client = client
+            return _full_scan_score_document(
+                client=client,
+                model=args.model,
+                query=query,
+                document=document,
+                reasoning_effort=args.reasoning_effort,
+                max_completion_tokens=args.max_completion_tokens,
+            )
+
+        scan_started = time.monotonic()
+        scores = []
+        with ThreadPoolExecutor(max_workers=min(args.workers, len(documents))) as executor:
+            futures = {executor.submit(score, document): document for document in documents}
+            progress = tqdm(
+                as_completed(futures),
+                total=len(futures),
+                desc=f"Full-Scan {question_id}",
+                unit="session",
+                dynamic_ncols=True,
+                file=sys.stderr,
+            )
+            for future in progress:
+                scores.append(future.result())
+        scores.sort(key=lambda item: (-item["relevance_score"], item["order"], item["document_id"]))
+        ranked = [item["document_id"] for item in scores[: args.top_k]]
+        _, document_order = document_maps(mapping, corpus_id)
+        if set(ranked) - set(document_order):
+            raise ValueError(f"Full-Scan returned IDs outside mapping: {question_id}")
+        chronological = sorted(ranked, key=document_order.__getitem__)
+        record = {
+            "question_id": question_id,
+            "corpus_id": corpus_id,
+            "baseline": "full_scan",
+            "query": query,
+            "native_retrieval_k": args.top_k,
+            "native_retrieved_memories": [],
+            "native_ranked_source_id_groups": [[document_id] for document_id in ranked],
+            "mapped_ranked_document_id_groups": [[document_id] for document_id in ranked],
+            "baseline_ranked_document_ids": ranked,
+            "baseline_final_chronological_document_ids": chronological,
+            "mapping_validation": {
+                "known_document_count": len(document_order),
+                "all_retrieved_ids_known": True,
+                "final_document_budget": args.top_k,
+                "within_budget": len(chronological) <= args.top_k,
+            },
+            "full_scan": {
+                "construction_duration_seconds": 0.0,
+                "documents_examined": len(documents),
+                "llm_calls": len(scores),
+                "query_duration_seconds": time.monotonic() - scan_started,
+                "candidate_scores": scores,
+            },
+        }
+        checkpoint_path = checkpoint_root / f"{question_id}.json"
+        atomic_write_json(
+            checkpoint_path,
+            {
+                "schema_version": "repeatmem.full-scan-checkpoint.v1",
+                "fingerprint": fingerprint,
+                "question_id": question_id,
+                "record": record,
+            },
+        )
+        records_by_question[question_id] = record
+        print(
+            f"[full-scan {query_index}/{len(pending)}] {question_id}: "
+            f"examined={len(documents)} seconds={record['full_scan']['query_duration_seconds']:.1f}",
+            flush=True,
+        )
+
+    records = [records_by_question[str(question["question_id"])] for question in questions]
+    elapsed = time.monotonic() - started
+    payload = {
+        "schema_version": "repeatmem.baseline-retrieval.v1",
+        "created_at": utc_now(),
+        "baseline": "full_scan",
+        "dataset": str(dataset_path),
+        "dataset_sha256": file_hash(dataset_path),
+        "safe_corpus_sha256": stable_hash(safe),
+        "mapping_sha256": file_hash(mapping_path),
+        "top_k": args.top_k,
+        "full_scan_fingerprint": fingerprint,
+        "full_scan_configuration": {
+            "method": "one_llm_relevance_judgment_per_raw_memory_session",
+            "model": args.model,
+            "llm_provider": args.llm_provider,
+            "base_url": args.base_url,
+            "reasoning_effort": args.reasoning_effort,
+            "max_completion_tokens": args.max_completion_tokens,
+            "construction_duration_seconds": 0.0,
+            "document_workers": args.workers,
+            "query_duration_seconds_excluding_cached": elapsed,
+        },
+        "records": records,
+    }
+    atomic_write_json(output_root / "construction_manifest.json", {
+        "schema_version": "repeatmem.full-scan-construction.v1",
+        "created_at": utc_now(),
+        "construction_duration_seconds": 0.0,
+        "llm_calls": 0,
+        "index_created": False,
+    })
+    atomic_write_json(output_path, payload)
+    print(json.dumps({"output": str(output_path), "queries": len(records), "seconds": elapsed}, indent=2))
     return 0
 
 
@@ -1577,6 +1883,7 @@ def selection_cache_provenance(
         "selector_reasoning_effort": args.selector_reasoning_effort,
         "selector_max_completion_tokens": args.selector_max_completion_tokens,
         "selector_validation_retries": args.selector_validation_retries,
+        "llm_provider": args.llm_provider,
         "base_url": args.base_url,
     }
 
@@ -1850,6 +2157,8 @@ def cmd_augment(args: argparse.Namespace) -> int:
         "repeatmem_ranking_policy": "truth_distance_idf",
         "rrf_kappa": args.rrf_kappa,
         "selector_model": args.selector_model,
+        "selector_llm_provider": args.llm_provider,
+        "selector_base_url": args.base_url,
         "selector_called": bool(missing_selection_ids),
         "selection_replay": (
             str(replay_source) if replay_source is not None else None
@@ -2330,8 +2639,18 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
 
 def add_model_connection(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--llm-provider",
+        choices=("openai", "vllm"),
+        default="openai",
+        help="OpenAI API or a vLLM OpenAI-compatible server (default: openai)",
+    )
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
-    parser.add_argument("--base-url", default=None)
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="API base URL; vLLM endpoints normally end with /v1",
+    )
 
 
 def add_dataset_mapping(parser: argparse.ArgumentParser) -> None:
@@ -2352,6 +2671,28 @@ def parser() -> argparse.ArgumentParser:
     prepare.add_argument("--limit", type=int)
     prepare.add_argument("--question-ids")
     prepare.set_defaults(func=cmd_prepare)
+
+    full_scan = commands.add_parser(
+        "full-scan",
+        help="LLM-score every raw memory session at query time (zero construction)",
+    )
+    add_dataset_mapping(full_scan)
+    full_scan.add_argument("--output-root", type=Path, required=True)
+    full_scan.add_argument("--model", required=True, help="LLM relevance-judge model")
+    full_scan.add_argument("--top-k", type=int, default=10)
+    full_scan.add_argument("--workers", type=int, default=8)
+    full_scan.add_argument("--reasoning-effort", default="minimal")
+    full_scan.add_argument("--max-completion-tokens", type=int, default=256)
+    full_scan.add_argument(
+        "--reuse-result", action="store_true",
+        help="Reuse a compatible completed Full-Scan retrieval artifact",
+    )
+    full_scan.add_argument(
+        "--force", action="store_true",
+        help="Ignore query checkpoints and rescan every memory session",
+    )
+    add_model_connection(full_scan)
+    full_scan.set_defaults(func=cmd_full_scan)
 
     build = commands.add_parser("build-index", help="Automatically build RepeatMem")
     build.add_argument("--safe-corpus", type=Path, required=True)
