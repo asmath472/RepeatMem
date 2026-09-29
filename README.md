@@ -119,6 +119,18 @@ BEAM 옵션은 로컬 데이터의 `BEAM_SCALE=100K|500K|1M|10M`,
 `RETRIEVAL_ONLY=1`을 지정하면 prepare, RepeatMem index build, native baseline
 retrieval, RepeatMem augmentation까지만 실행하고 answer 및 judge 단계를 생략한다.
 
+세 benchmark에서 A-Mem, Mem0, LightMem을 오픈 모델로 새로 실행하려면:
+
+```bash
+export VLLM_API_KEY='...'
+bash bash/run_all_baselines_open_model.sh
+```
+
+기본 설정은 LongMemEval-S 전체, BEAM-100K 전체, MemBench FirstAgent
+aggregative/roles 전체를 새 출력 디렉터리에서 retrieval까지만 실행한다.
+`RETRIEVAL_ONLY=0`은 answer와 judge도 같은 오픈 모델로 실행한다.
+`RUN_ROOT=/path/to/run RESUME=1`로 중단된 실행을 이어갈 수 있다.
+
 ## 저장된 retrieval 결과만 재평가
 
 답변 생성이나 API 호출 없이 이미 만든 `fusion/<baseline>/retrieval.json`을

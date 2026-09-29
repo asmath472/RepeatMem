@@ -248,7 +248,8 @@ for baseline in "${baseline_list[@]}"; do
     --retrieval "$OUT/comparison/$baseline/retrieval.json" \
     --output-root "$OUT/answers/$baseline" \
     --answer-model "$ANSWER_MODEL" \
-    --answer-reasoning-effort medium
+    --answer-reasoning-effort medium \
+    "${model_connection_options[@]}"
 
   printf '\n[6/6] %s: Evaluate answer and retrieval performance\n' "$baseline"
   PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" evaluate \
@@ -256,6 +257,7 @@ for baseline in "${baseline_list[@]}"; do
     --answers "$OUT/answers/$baseline/answers.json" \
     --memorydata-root "$MD_ROOT" \
     --judge-model "$JUDGE_MODEL" \
+    "${model_connection_options[@]}" \
     --output "$OUT/evaluation/$baseline.json"
 done
 

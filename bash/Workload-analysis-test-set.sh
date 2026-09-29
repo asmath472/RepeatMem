@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a small, fixed workload (3 corpus-query pairs per benchmark) to profile
-# construction time for RepeatMem and the three native memory systems.
+# construction time and Mem0 search-only latency for native memory systems.
 #
 # Example:
 #   export VLLM_API_KEY=token
@@ -26,6 +26,7 @@ LLM_API_KEY_ENV="${LLM_API_KEY_ENV:-VLLM_API_KEY}"
 WORKERS="${WORKERS:-1}"
 TOP_K="${TOP_K:-10}"
 BASELINES="${BASELINES:-a_mem mem0 lightmem}"
+RETRIEVAL_ONLY="${RETRIEVAL_ONLY:-1}"
 A_MEM_AGENT_CONFIG="${A_MEM_AGENT_CONFIG:-$TEST_ROOT/configs/a_mem_vllm_bge_m3.yaml}"
 MEM0_AGENT_CONFIG="${MEM0_AGENT_CONFIG:-$TEST_ROOT/configs/mem0_vllm_bge_m3.yaml}"
 LIGHTMEM_AGENT_CONFIG="${LIGHTMEM_AGENT_CONFIG:-$TEST_ROOT/configs/lightmem_vllm_bge_m3.yaml}"
@@ -48,6 +49,24 @@ export OPENAI_API_KEY="${OPENAI_API_KEY:-$WORKLOAD_API_KEY}"
 export OPENAI_BASE_URL="${OPENAI_BASE_URL:-$LLM_BASE_URL}"
 mkdir -p "$RUN_ROOT"
 
+# A selected baseline starts from clean native, retrieval, and answer artifacts.
+if [[ " $BASELINES " == *" mem0 "* ]]; then
+  printf 'Removing Mem0 artifacts under %s\n' "$RUN_ROOT"
+  rm -f -- \
+    "$RUN_ROOT/mem0-search-latency-summary.json" \
+    "$RUN_ROOT/mem0-search-latency-summary.md"
+  for benchmark in longmemeval beam membench; do
+    benchmark_out="$RUN_ROOT/$benchmark"
+    for relative_path in \
+      baseline/mem0 \
+      comparison/mem0 \
+      answers/mem0 \
+      evaluation/mem0; do
+      rm -rf -- "$benchmark_out/$relative_path"
+    done
+  done
+fi
+
 for benchmark in longmemeval beam membench; do
   data="$TEST_ROOT/$benchmark/dataset.json"
   out="$RUN_ROOT/$benchmark"
@@ -59,7 +78,7 @@ for benchmark in longmemeval beam membench; do
   BASELINES="$BASELINES" \
   TOP_K="$TOP_K" \
   WORKERS="$WORKERS" \
-  RETRIEVAL_ONLY=1 \
+  RETRIEVAL_ONLY="$RETRIEVAL_ONLY" \
   REUSE_BASELINE_RESULTS=0 \
   BASELINE_INDEX_MANIFEST='' \
   LLM_PROVIDER=vllm \
@@ -80,6 +99,7 @@ from pathlib import Path
 
 run_root = Path(sys.argv[1])
 rows = []
+search_latency_rows = []
 for benchmark_dir in sorted(path for path in run_root.iterdir() if path.is_dir()):
     manifest_path = benchmark_dir / "index-build" / "construction_manifest.json"
     if manifest_path.is_file():
@@ -109,6 +129,14 @@ for benchmark_dir in sorted(path for path in run_root.iterdir() if path.is_dir()
             "parallel_wall_seconds": report.get("duration_seconds"),
             "source": str(report_path),
         })
+        search_stats = report.get("retrieval_search_latency")
+        if method == "mem0" and search_stats:
+            search_latency_rows.append({
+                "benchmark": benchmark_dir.name,
+                "method": label,
+                **search_stats,
+                "source": str(report_path),
+            })
 payload = {"schema_version": "repeatmem.workload-construction-summary.v1", "rows": rows}
 (run_root / "construction-summary.json").write_text(json.dumps(payload, indent=2) + "\n")
 lines = ["# Workload construction-time summary", "", "| Benchmark | Method | Construction time (sum) | Run wall-clock |", "|---|---|---:|---:|"]
@@ -118,4 +146,33 @@ for row in rows:
     lines.append(f"| {row['benchmark']} | {row['method']} | {fmt(row['construction_seconds'])} | {fmt(row['parallel_wall_seconds'])} |")
 (run_root / "construction-summary.md").write_text("\n".join(lines) + "\n")
 print("\n".join(lines))
+latency_payload = {
+    "schema_version": "repeatmem.mem0-search-latency.v1",
+    "measurement": "Mem0 Memory.search() wall time; excludes answer generation",
+    "rows": search_latency_rows,
+}
+(run_root / "mem0-search-latency-summary.json").write_text(
+    json.dumps(latency_payload, indent=2) + "\n"
+)
+search_lines = [
+    "# Mem0 search-only latency",
+    "",
+    "Measured around Mem0 Memory.search(); answer generation is excluded.",
+    "",
+    "| Benchmark | Method | Queries | Mean | Median | P95 | Total |",
+    "|---|---|---:|---:|---:|---:|---:|",
+]
+for row in search_latency_rows:
+    def fmt(value):
+        return "N/A" if value is None else f"{float(value):.3f}s"
+    search_lines.append(
+        f"| {row['benchmark']} | {row['method']} | {row['query_count']} | "
+        f"{fmt(row['mean_seconds'])} | "
+        f"{fmt(row['median_seconds'])} | {fmt(row['p95_seconds'])} | "
+        f"{fmt(row['total_seconds'])} |"
+    )
+(run_root / "mem0-search-latency-summary.md").write_text(
+    "\n".join(search_lines) + "\n"
+)
+print("\n".join(search_lines))
 PY2

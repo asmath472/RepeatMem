@@ -895,6 +895,11 @@ def standardize_baseline_results(
                 "query": build_question_query(question),
                 "native_retrieval_k": native_k,
                 "native_retrieved_memories": raw_memories,
+                "retrieval_search_seconds": (
+                    float(row["retrieval_search_seconds"])
+                    if isinstance(row.get("retrieval_search_seconds"), (int, float))
+                    else None
+                ),
                 "native_ranked_source_id_groups": native_source_groups,
                 "mapped_ranked_document_id_groups": mapped_document_groups,
                 "baseline_ranked_document_ids": ranked,
@@ -1236,6 +1241,15 @@ def _baseline_inference_process_entry(
                     f"Native agent returned {type(agent_output).__name__}, expected dict"
                 )
             record = dict(agent_output)
+            if state["baseline"] == "mem0":
+                search_seconds = getattr(
+                    agent.memory, "_repeatmem_last_search_seconds", None
+                )
+                if not isinstance(search_seconds, (int, float)):
+                    raise RuntimeError(
+                        "Mem0 search duration was not captured for this query"
+                    )
+                record["retrieval_search_seconds"] = float(search_seconds)
             record.update(
                 {
                     "answer": answer,
@@ -1388,6 +1402,10 @@ def _valid_cached_native_record(
         and int(record.get("context_id", -1)) == expected["context_index"]
         and record.get("query") == expected["query"]
         and isinstance(record.get("retrieved_source_id_groups"), list)
+        and (
+            not expected.get("require_search_timing")
+            or isinstance(record.get("retrieval_search_seconds"), (int, float))
+        )
     )
 
 
@@ -1453,6 +1471,7 @@ def _run_parallel_baseline_inference(
                 expected_by_question[question_id] = {
                     "context_index": context_index,
                     "query": query,
+                    "require_search_timing": baseline == "mem0",
                 }
             query_offset += 1
     if set(expected_by_question) != wanted_question_ids:
@@ -1617,6 +1636,28 @@ def _run_parallel_baseline_inference(
     ordered_records = [
         records_by_question[str(question["question_id"])] for question in questions
     ]
+    if baseline == "mem0":
+        search_seconds = sorted(
+            float(record["retrieval_search_seconds"])
+            for record in ordered_records
+        )
+        report["retrieval_search_latency"] = {
+            "measurement": "Mem0 Memory.search() wall time; excludes answer generation",
+            "query_count": len(search_seconds),
+            "total_seconds": round(sum(search_seconds), 6),
+            "mean_seconds": round(statistics.fmean(search_seconds), 6)
+            if search_seconds
+            else None,
+            "median_seconds": round(statistics.median(search_seconds), 6)
+            if search_seconds
+            else None,
+            "p95_seconds": round(
+                search_seconds[max(0, math.ceil(0.95 * len(search_seconds)) - 1)],
+                6,
+            )
+            if search_seconds
+            else None,
+        }
     duration_seconds = time.monotonic() - started
     payload = {
         "agent_config": agent_config,
