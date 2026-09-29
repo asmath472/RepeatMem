@@ -358,9 +358,70 @@ class RepeatIndexBuilder:
         root = self.artifact_root / corpus_id
         ner_root = root / "ner"
         ner_root.mkdir(parents=True, exist_ok=True)
+        state_path = root / "document_manifest.json"
+        results_path = root / "ner_results.json"
+        document_by_id = {
+            str(document["document_id"]): document for document in documents
+        }
+        if len(document_by_id) != len(documents):
+            raise ValueError(f"Duplicate document IDs in corpus {corpus_id}")
+        document_fingerprints = {
+            document_id: stable_hash(
+                {
+                    "date": document.get("date"),
+                    "user_utterances": document.get("user_utterances"),
+                }
+            )
+            for document_id, document in document_by_id.items()
+        }
+        state_signature = stable_hash(
+            {
+                "protocol": OPENIE_PROTOCOL,
+                "max_session_chars": self.config.max_session_chars,
+            }
+        )
+        previous_fingerprints: dict[str, str] = {}
+        previous_results: list[dict[str, Any]] = []
+        if not self.force and state_path.is_file() and results_path.is_file():
+            try:
+                previous_state = load_json(state_path)
+                if previous_state.get("state_signature") == state_signature:
+                    previous_fingerprints = {
+                        str(document_id): str(fingerprint)
+                        for document_id, fingerprint in (
+                            previous_state.get("document_fingerprints") or {}
+                        ).items()
+                    }
+                    previous_results = list((load_json(results_path).get("chunks") or []))
+            except (OSError, TypeError, ValueError):
+                # A missing or incompatible state is rebuilt safely below.
+                previous_fingerprints, previous_results = {}, []
+        previous_by_document: dict[str, list[dict[str, Any]]] = {}
+        for result in previous_results:
+            document_id = str(result.get("document_id") or "")
+            if document_id:
+                previous_by_document.setdefault(document_id, []).append(result)
+        unchanged_document_ids = {
+            document_id
+            for document_id, fingerprint in document_fingerprints.items()
+            if previous_fingerprints.get(document_id) == fingerprint
+            and document_id in previous_by_document
+        }
+        added_document_ids = set(document_by_id) - set(previous_fingerprints)
+        deleted_document_ids = set(previous_fingerprints) - set(document_by_id)
+        updated_document_ids = {
+            document_id
+            for document_id in set(document_by_id) & set(previous_fingerprints)
+            if previous_fingerprints[document_id] != document_fingerprints[document_id]
+        }
+        changed_documents = [
+            document
+            for document_id, document in document_by_id.items()
+            if document_id not in unchanged_document_ids
+        ]
         chunks = [
             chunk
-            for document in documents
+            for document in changed_documents
             for chunk in session_chunks(document, self.config.max_session_chars)
         ]
 
@@ -388,10 +449,31 @@ class RepeatIndexBuilder:
                 "skip_stage": "ner" if skipped else None,
             }
 
-        ner_results = self._parallel(extract_ner, list(enumerate(chunks)))
+        ner_results = [
+            result
+            for document_id in unchanged_document_ids
+            for result in previous_by_document[document_id]
+        ]
+        ner_results.extend(self._parallel(extract_ner, list(enumerate(chunks))))
+        document_order = {
+            document_id: index for index, document_id in enumerate(document_by_id)
+        }
+        ner_results.sort(
+            key=lambda result: (
+                document_order[str(result["document_id"])],
+                str(result["source_id"]),
+            )
+        )
         atomic_write_json(
-            root / "ner_results.json",
+            results_path,
             {"protocol": OPENIE_PROTOCOL, "chunks": ner_results},
+        )
+        atomic_write_json(
+            state_path,
+            {
+                "state_signature": state_signature,
+                "document_fingerprints": document_fingerprints,
+            },
         )
         rows, audit_rows = aggregate_entity_index(
             ner_results,
@@ -410,7 +492,8 @@ class RepeatIndexBuilder:
             "corpus_id": corpus_id,
             "key_generation_protocol": OPENIE_PROTOCOL,
             "document_count": len(documents),
-            "session_chunk_count": len(chunks),
+            "session_chunk_count": len(ner_results),
+            "processed_session_chunk_count": len(chunks),
             "named_entity_mention_count": sum(
                 len(result["named_entities"]) for result in ner_results
             ),
@@ -434,6 +517,10 @@ class RepeatIndexBuilder:
                 for result in ner_results
                 if result["skipped"]
             ],
+            "added_document_count": len(added_document_ids),
+            "deleted_document_count": len(deleted_document_ids),
+            "updated_document_count": len(updated_document_ids),
+            "unchanged_document_count": len(unchanged_document_ids),
         }
         atomic_write_json(root / "build_report.json", report)
         return rows, report

@@ -223,5 +223,6 @@ RESEARCH.md 
 # !/data/repeatmem_live_example/
 # !/data/repeatmem_live_example/input.json
 /artifacts/*
+/artifacts_archive/*
 /paper/*
 /tests/*

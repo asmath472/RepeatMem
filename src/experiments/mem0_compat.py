@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -136,7 +137,7 @@ def sanitize_mem0_response(
 
 
 def install_mem0_response_compatibility(memorydata_root: Path) -> None:
-    """Patch the vendored Mem0 LLM boundary in the current worker process."""
+    """Patch Mem0 response handling and time its native search call."""
     source_root = (Path(memorydata_root) / "methods" / "mem0" / "source").resolve()
     source_value = str(source_root)
     if source_value not in sys.path:
@@ -145,6 +146,16 @@ def install_mem0_response_compatibility(memorydata_root: Path) -> None:
 
     if getattr(Memory, "_repeatmem_response_compatibility", False):
         return
+    original_search = Memory.search
+
+    def timed_search(self: Any, *args: Any, **kwargs: Any) -> Any:
+        started = time.perf_counter()
+        try:
+            return original_search(self, *args, **kwargs)
+        finally:
+            self._repeatmem_last_search_seconds = time.perf_counter() - started
+
+    Memory.search = timed_search
     original_init = Memory.__init__
 
     def compatible_init(self: Any, *args: Any, **kwargs: Any) -> None:
