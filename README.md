@@ -13,7 +13,7 @@ source .venv/bin/activate
 uv pip install -r requirements.txt
 ```
 
-Next, we set up the datasets using MemoryData and external benchmarks. Place the released benchmark data in `AgentMemoryBench`. Only the LongMemEval data is provided in the review version.
+Next, we set up the datasets using MemoryData and external benchmarks. Place the released benchmark data in `AgentMemoryBench` (or given data zipfile name. We call this as `AgentMemoryBench` hereafter). Only the LongMemEval data is provided in the review version.
 Clone MemoryData as follows:
 
 ```bash
@@ -23,7 +23,7 @@ git checkout bdbe698
 ```
 
 **Patches for MemoryData**
-우리는 MemoryData 에 우리 실험 목적에 맞게 패치를 진행했다. 다음 절차에 따라 MemoryData 에 패치를 진행하라
+We patched `MemoryData` to suit our experimental setup. Apply the patches to `MemoryData` using the following steps:
 1. Replace `RepeatMem/MemoryData/config` with the contents of the `AgentMemoryBench/MemoryData-patches/config` directory in the released benchmark data (delete the original directory and overwrite it).
 2. Move `AgentMemoryBench/MemoryData-patches/longmemeval` to `RepeatMem/MemoryData/benchmark/longmemeval`.
 3. Replace `MemoryData/benchmark/memoryagentbench/loader.py` with `AgentMemoryBench/MemoryData-patches/loader.py`
