@@ -32,7 +32,7 @@ case "$BENCHMARK" in
       exec bash "$RM_ROOT/bash/run_longmemeval.sh"
     ;;
   membench)
-    TOP_K="${TOP_K:-10}"
+    TOP_K="${TOP_K:-30}"
     MEMBENCH_AGENT_VIEW="${MEMBENCH_AGENT_VIEW:-FirstAgent}"
     MEMBENCH_SLICE="${MEMBENCH_SLICE:-simple}"
     MEMBENCH_BRANCHES="${MEMBENCH_BRANCHES:-}"

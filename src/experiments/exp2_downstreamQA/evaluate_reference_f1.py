@@ -93,7 +93,7 @@ def value(payload: dict[str, Any] | None, condition: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compute reference-answer F1 for all downloaded native/RRF downstream-QA pairs.")
     parser.add_argument("--artifacts-root", type=Path, default=Path("artifacts"))
-    parser.add_argument("--model", default="gpt-5-nano", help="Generation-model artifact directory to evaluate.")
+    parser.add_argument("--model", default="gpt-6-luna", help="Generation-model artifact directory to evaluate.")
     args = parser.parse_args()
     root = args.artifacts_root.expanduser().resolve() / "downstreamqa" / args.model
     evaluations = {}

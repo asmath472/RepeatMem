@@ -63,25 +63,16 @@ def tokenize(text: Any) -> list[str]:
     return TOKEN_RE.findall(str(text or "").casefold())
 
 
-def render_session(session: Any, session_id: str, date: str) -> str:
-    """Turn normalized session content into the lexical BM25 document."""
-    parts = [f"Session {session_id}"]
-    if date:
-        parts.append(str(date))
-    if isinstance(session, str):
-        parts.append(session)
-    elif isinstance(session, list):
-        for turn in session:
-            if isinstance(turn, dict):
-                role = str(turn.get("role") or "").strip()
-                content = str(turn.get("content") or "").strip()
-                if content:
-                    parts.append(f"{role}: {content}" if role else content)
-            elif turn is not None:
-                parts.append(str(turn))
-    elif session is not None:
-        parts.append(str(session))
-    return "\n".join(parts)
+def render_session(session: Any) -> str:
+    """Index only user utterances from a role-labeled session."""
+    if not isinstance(session, list):
+        raise ValueError("BM25 sessions must be lists of role-labeled turns")
+    return "\n".join(
+        str(turn.get("content") or "")
+        for turn in session
+        if isinstance(turn, dict)
+        and str(turn.get("role") or "").casefold() == "user"
+    )
 
 
 def question_views(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -208,7 +199,7 @@ def build_indexes(entries: list[dict[str, Any]], *, k1: float, b: float) -> dict
         documents = [
             {
                 "document_id": str(session_id),
-                "tokens": tokenize(render_session(session, str(session_id), str(date or ""))),
+                "tokens": tokenize(render_session(session)),
             }
             for session_id, session, date in zip(session_ids, sessions, dates)
         ]

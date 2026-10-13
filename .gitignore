@@ -225,4 +225,7 @@ RESEARCH.md 
 /artifacts/*
 /artifacts_archive/*
 /paper/*
+# !/paper/Gain_analysis.md
 /tests/*
+
+/AgentMemoryBench/*

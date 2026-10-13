@@ -10,7 +10,7 @@
 #   LIMIT=0 BASELINES='a_mem mem0 lightmem' bash bash/run_longmemeval.sh
 #
 # Override the output directory or model:
-#   OUT=/path/to/output ANSWER_MODEL=gpt-5-mini bash bash/run_longmemeval.sh
+#   OUT=/path/to/output ANSWER_MODEL=gpt-6-luna bash bash/run_longmemeval.sh
 # Retrieval only (no answer generation or judge calls):
 #   RETRIEVAL_ONLY=1 TOP_K=20 bash bash/run_longmemeval.sh
 # vLLM for RepeatMem construction and query-program generation:
@@ -47,16 +47,16 @@ SELECTION_REPLAY="${SELECTION_REPLAY:-}" # Optional read-only expression mapping
 SELECTION_CACHE="${SELECTION_CACHE:-}"   # Default resolved below: OUT/selection-cache.json
 REFRESH_SELECTION_CACHE="${REFRESH_SELECTION_CACHE:-0}"
 
-KEY_GENERATOR_MODEL="${KEY_GENERATOR_MODEL:-${EXTRACTOR_MODEL:-gpt-5-mini}}"
-SELECTOR_MODEL="${SELECTOR_MODEL:-gpt-5-mini}"
+KEY_GENERATOR_MODEL="${KEY_GENERATOR_MODEL:-${EXTRACTOR_MODEL:-gpt-6-luna}}"
+SELECTOR_MODEL="${SELECTOR_MODEL:-gpt-6-luna}"
 SELECTOR_VALIDATION_RETRIES="${SELECTOR_VALIDATION_RETRIES:-1}"
-ANSWER_MODEL="${ANSWER_MODEL:-gpt-5-mini}"
+ANSWER_MODEL="${ANSWER_MODEL:-gpt-6-luna}"
 JUDGE_MODEL="${JUDGE_MODEL:-gpt-4.1-mini}"
 # Override these independently when native baselines use an OpenAI-compatible
 # open-weight model service (for example, vLLM).
-A_MEM_AGENT_CONFIG="${A_MEM_AGENT_CONFIG:-$MD_ROOT/config/gpt5_nano/a_mem.yaml}"
-MEM0_AGENT_CONFIG="${MEM0_AGENT_CONFIG:-$MD_ROOT/config/gpt5_nano/mem0.yaml}"
-LIGHTMEM_AGENT_CONFIG="${LIGHTMEM_AGENT_CONFIG:-$MD_ROOT/config/gpt5_nano/lightmem.yaml}"
+A_MEM_AGENT_CONFIG="${A_MEM_AGENT_CONFIG:-$MD_ROOT/config/gpt6_luna/a_mem.yaml}"
+MEM0_AGENT_CONFIG="${MEM0_AGENT_CONFIG:-$MD_ROOT/config/gpt6_luna/mem0.yaml}"
+LIGHTMEM_AGENT_CONFIG="${LIGHTMEM_AGENT_CONFIG:-$MD_ROOT/config/gpt6_luna/lightmem.yaml}"
 LLM_PROVIDER="${LLM_PROVIDER:-openai}"
 LLM_BASE_URL="${LLM_BASE_URL:-}"
 LLM_API_KEY_ENV="${LLM_API_KEY_ENV:-OPENAI_API_KEY}"

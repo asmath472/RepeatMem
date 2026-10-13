@@ -34,12 +34,18 @@ for benchmark in longmemeval membench beam; do
   for baseline in a_mem mem0 lightmem; do
     while IFS= read -r -d '' raw; do
       found=$((found + 1))
-      output_dir="${raw%/comparison/$baseline/retrieval.json}/fusion-algorithms/$baseline"
+      run_dir="${raw%/comparison/$baseline/retrieval.json}"
+      output_dir="$run_dir/fusion-algorithms/$baseline"
+      dataset_args=()
+      if [[ -f "$run_dir/input/dataset.json" ]]; then
+        dataset_args=(--dataset "$run_dir/input/dataset.json")
+      fi
       printf '\n[%s / %s] non-RRF fusion: %s\n' "$benchmark" "$baseline" "$raw"
       PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" \
         "$ROOT/src/experiments/exp4.1_different-fusion-alg/different-fusion-alg.py" \
         --raw-retrieval "$raw" \
         --output-dir "$output_dir" \
+        "${dataset_args[@]}" \
         "${fusion_args[@]}"
 
       if [[ "$EVALUATE" == "1" ]]; then

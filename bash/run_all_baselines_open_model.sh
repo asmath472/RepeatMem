@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Run A-Mem, Mem0, and LightMem on LongMemEval-S, BEAM-100K, and MemBench.
+# Run LightMem, LLM Full-Scan, A-Mem, and Mem0 on LongMemEval-S, BEAM-100K,
+# and MemBench. Failed stages are recorded and the remaining stages continue.
 # Each invocation gets a new artifact directory. RETRIEVAL_ONLY=1 measures
 # retrieval without the paired answer and judge stages.
+# Full-Scan examines each user-only session for every selected query. Its queries
+# and document judgments run sequentially by default (FULL_SCAN_WORKERS=1).
 #
 # Example (local vLLM endpoints that accept a placeholder bearer token):
 #   WORKLOAD_API_KEY=token bash bash/run_all_baselines_open_model.sh
 # Use RETRIEVAL_ONLY=0 to also generate answers and evaluate them.
+# Set RUN_FULL_SCAN=0 to skip the Full-Scan baseline.
 
 set -euo pipefail
 
@@ -14,19 +18,27 @@ RM_PY="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
 MD_ROOT="${MD_ROOT:-/mnt/disk1/shan/AgentMemory/MemoryData}"
 BENCHMARK_ROOT="${BENCHMARK_ROOT:-/mnt/disk1/shan/AgentMemoryBench}"
 CONFIG_ROOT="${CONFIG_ROOT:-$RM_ROOT/artifacts/workload-analysis-test-set/configs}"
-OPEN_MODEL="${OPEN_MODEL:-Qwen/Qwen3-30B-A3B-Instruct-2507}"
+OPEN_MODEL="${OPEN_MODEL:-Qwen/Qwen2.5-3B-Instruct}"
 EMBEDDING_MODEL="${EMBEDDING_MODEL:-BAAI/bge-m3}"
 EMBEDDING_DIMS="${EMBEDDING_DIMS:-1024}"
 LLM_BASE_URL="${LLM_BASE_URL:-http://localhost:8000/v1}"
 EMBEDDING_BASE_URL="${EMBEDDING_BASE_URL:-http://localhost:8001/v1}"
 LLM_API_KEY_ENV="${LLM_API_KEY_ENV:-VLLM_API_KEY}"
-BENCHMARKS="${BENCHMARKS:-longmemeval beam membench}"
-BASELINES="${BASELINES:-a_mem mem0 lightmem}"
-WORKERS="${WORKERS:-12}"
+BENCHMARKS="${BENCHMARKS:-longmemeval}"
+BASELINES="${BASELINES:-lightmem a_mem mem0}"
+WORKERS="${WORKERS:-1}"
 TOP_K="${TOP_K:-10}"
 FINAL_TOP_K="${FINAL_TOP_K:-10}"
 RETRIEVAL_ONLY="${RETRIEVAL_ONLY:-1}"
+# RUN_FULL_SCAN="${RUN_FULL_SCAN:-1}"
+RUN_FULL_SCAN="${RUN_FULL_SCAN:-0}"
+FULL_SCAN_WORKERS="${FULL_SCAN_WORKERS:-1}"
+FULL_SCAN_MODEL="${FULL_SCAN_MODEL:-$OPEN_MODEL}"
+FULL_SCAN_REASONING_EFFORT="${FULL_SCAN_REASONING_EFFORT:-minimal}"
+FULL_SCAN_MAX_COMPLETION_TOKENS="${FULL_SCAN_MAX_COMPLETION_TOKENS:-256}"
 RESUME="${RESUME:-0}"
+FULL_SCAN_REUSE_RESULT="${FULL_SCAN_REUSE_RESULT:-$RESUME}"
+LIMIT="${LIMIT:-0}"
 WAIT_FOR_PID="${WAIT_FOR_PID:-}"
 LONGMEMEVAL_DATA="${LONGMEMEVAL_DATA:-$BENCHMARK_ROOT/LongMemEval/data/longmemeval_s_cleaned.json}"
 BEAM_INPUT="${BEAM_INPUT:-$BENCHMARK_ROOT/BEAM}"
@@ -39,9 +51,6 @@ RUN_ROOT="${RUN_ROOT:-$RM_ROOT/artifacts/open-model-all-baselines/$RUN_ID}"
 
 [[ -x "$RM_PY" ]] || { echo "Python executable is unavailable: $RM_PY" >&2; exit 1; }
 [[ -f "$MD_ROOT/main.py" ]] || { echo "MemoryData is unavailable: $MD_ROOT" >&2; exit 1; }
-[[ -f "$LONGMEMEVAL_DATA" ]] || { echo "LongMemEval-S dataset is unavailable: $LONGMEMEVAL_DATA" >&2; exit 1; }
-[[ -d "$BEAM_INPUT" ]] || { echo "BEAM source is unavailable: $BEAM_INPUT" >&2; exit 1; }
-[[ -f "$MEMBENCH_INPUT" ]] || { echo "MemBench dataset is unavailable: $MEMBENCH_INPUT" >&2; exit 1; }
 for method in a_mem mem0 lightmem; do
   [[ -f "$CONFIG_ROOT/${method}_vllm_bge_m3.yaml" ]] || {
     echo "Open-model config is unavailable: $CONFIG_ROOT/${method}_vllm_bge_m3.yaml" >&2
@@ -50,7 +59,14 @@ for method in a_mem mem0 lightmem; do
 done
 [[ "$RESUME" =~ ^(0|1)$ ]] || { echo 'RESUME must be 0 or 1.' >&2; exit 1; }
 [[ "$RETRIEVAL_ONLY" =~ ^(0|1)$ ]] || { echo 'RETRIEVAL_ONLY must be 0 or 1.' >&2; exit 1; }
+[[ "$RUN_FULL_SCAN" =~ ^(0|1)$ ]] || { echo 'RUN_FULL_SCAN must be 0 or 1.' >&2; exit 1; }
+[[ "$FULL_SCAN_REUSE_RESULT" =~ ^(0|1)$ ]] || { echo 'FULL_SCAN_REUSE_RESULT must be 0 or 1.' >&2; exit 1; }
+[[ "$LIMIT" =~ ^(0|[1-9][0-9]*)$ ]] || { echo 'LIMIT must be nonnegative.' >&2; exit 1; }
 [[ "$WORKERS" =~ ^[1-9][0-9]*$ ]] || { echo 'WORKERS must be positive.' >&2; exit 1; }
+[[ "$FULL_SCAN_WORKERS" =~ ^[1-9][0-9]*$ ]] || { echo 'FULL_SCAN_WORKERS must be positive.' >&2; exit 1; }
+[[ "$FULL_SCAN_MAX_COMPLETION_TOKENS" =~ ^[1-9][0-9]*$ ]] || {
+  echo 'FULL_SCAN_MAX_COMPLETION_TOKENS must be positive.' >&2; exit 1;
+}
 [[ "$TOP_K" =~ ^[1-9][0-9]*$ && "$FINAL_TOP_K" =~ ^[1-9][0-9]*$ ]] || {
   echo 'TOP_K and FINAL_TOP_K must be positive.' >&2
   exit 1
@@ -68,11 +84,28 @@ read -r -a baseline_list <<< "$BASELINES"
   exit 1
 }
 for benchmark in "${benchmark_list[@]}"; do
-  case "$benchmark" in longmemeval|beam|membench) ;; *) echo "Unsupported benchmark: $benchmark" >&2; exit 1 ;; esac
+  case "$benchmark" in
+    longmemeval) [[ -f "$LONGMEMEVAL_DATA" ]] || { echo "LongMemEval-S dataset is unavailable: $LONGMEMEVAL_DATA" >&2; exit 1; } ;;
+    beam) [[ -d "$BEAM_INPUT" ]] || { echo "BEAM source is unavailable: $BEAM_INPUT" >&2; exit 1; } ;;
+    membench) [[ -f "$MEMBENCH_INPUT" ]] || { echo "MemBench dataset is unavailable: $MEMBENCH_INPUT" >&2; exit 1; } ;;
+    *) echo "Unsupported benchmark: $benchmark" >&2; exit 1 ;;
+  esac
 done
 for baseline in "${baseline_list[@]}"; do
   case "$baseline" in a_mem|mem0|lightmem) ;; *) echo "Unsupported baseline: $baseline" >&2; exit 1 ;; esac
 done
+stage_list=()
+full_scan_added=0
+for baseline in "${baseline_list[@]}"; do
+  stage_list+=("$baseline")
+  if [[ "$baseline" == lightmem && "$RUN_FULL_SCAN" == 1 ]]; then
+    stage_list+=(full_scan)
+    full_scan_added=1
+  fi
+done
+if [[ "$RUN_FULL_SCAN" == 1 && "$full_scan_added" == 0 ]]; then
+  stage_list=(full_scan "${stage_list[@]}")
+fi
 
 if [[ -z "${WORKLOAD_API_KEY:-}" ]]; then
   [[ -n "${!LLM_API_KEY_ENV:-}" ]] || {
@@ -93,7 +126,7 @@ export ANSWER_MODEL="$OPEN_MODEL" JUDGE_MODEL="$OPEN_MODEL"
 export RM_PY MD_ROOT BASELINES WORKERS TOP_K FINAL_TOP_K RETRIEVAL_ONLY
 export BENCHMARKS LONGMEMEVAL_DATA EMBEDDING_MODEL EMBEDDING_DIMS
 export BASELINE_INDEX_MANIFEST=''
-export LIMIT=0
+export LIMIT
 export MEMBENCH_AGENT_VIEW MEMBENCH_SLICE MEMBENCH_BRANCHES MEMBENCH_INPUT
 export BEAM_INPUT
 
@@ -162,8 +195,9 @@ export REUSE_BASELINE_RESULTS="$RESUME"
 
 exec > >(tee -a "$RUN_ROOT/run.log") 2>&1
 printf '%s\n' "$$" > "$RUN_ROOT/runner.pid"
-printf 'Run root: %s\nModel: %s\nBenchmarks: %s\nBaselines: %s\nRetrieval only: %s\n' \
-  "$RUN_ROOT" "$OPEN_MODEL" "$BENCHMARKS" "$BASELINES" "$RETRIEVAL_ONLY"
+printf 'Run root: %s\nModel: %s\nBenchmarks: %s\nStages: %s\nLimit: %s\nRetrieval only: %s\nFull-Scan: %s (document workers=%s)\n' \
+  "$RUN_ROOT" "$OPEN_MODEL" "$BENCHMARKS" "${stage_list[*]}" "$LIMIT" \
+  "$RETRIEVAL_ONLY" "$RUN_FULL_SCAN" "$FULL_SCAN_WORKERS"
 if [[ -n "$WAIT_FOR_PID" ]]; then
   printf 'Waiting for existing workload process %s to finish.\n' "$WAIT_FOR_PID"
   while kill -0 "$WAIT_FOR_PID" 2>/dev/null; do
@@ -173,40 +207,49 @@ fi
 
 failed=0
 for benchmark in "${benchmark_list[@]}"; do
-  printf '\n=== %s: %s ===\n' "$benchmark" "$BASELINES"
-  started=$SECONDS
-  case "$benchmark" in
-    longmemeval)
-      if DATA="$LONGMEMEVAL_DATA" OUT="$RUN_ROOT/longmemeval" \
-          bash "$RM_ROOT/bash/run_longmemeval.sh"; then
+  for stage in "${stage_list[@]}"; do
+    printf '\n=== %s: %s ===\n' "$benchmark" "$stage"
+    started=$SECONDS
+    if [[ "$stage" == full_scan ]]; then
+      case "$benchmark" in
+        longmemeval) full_scan_data="$LONGMEMEVAL_DATA"; full_scan_limit="$LIMIT" ;;
+        beam|membench) full_scan_data="$RUN_ROOT/$benchmark/input/dataset.json"; full_scan_limit=0 ;;
+      esac
+      if DATA="$full_scan_data" OUT="$RUN_ROOT/$benchmark/full-scan" \
+          LIMIT="$full_scan_limit" TOP_K="$TOP_K" WORKERS="$FULL_SCAN_WORKERS" \
+          LLM_PROVIDER=vllm LLM_BASE_URL="$LLM_BASE_URL" \
+          LLM_API_KEY_ENV=WORKLOAD_API_KEY FULL_SCAN_MODEL="$FULL_SCAN_MODEL" \
+          FULL_SCAN_REASONING_EFFORT="$FULL_SCAN_REASONING_EFFORT" \
+          FULL_SCAN_MAX_COMPLETION_TOKENS="$FULL_SCAN_MAX_COMPLETION_TOKENS" \
+          REUSE_RESULT="$FULL_SCAN_REUSE_RESULT" \
+          bash "$RM_ROOT/bash/Full-scan.sh"; then
         status=0
       else
         status=$?
       fi
-      ;;
-    beam)
-      if BENCHMARK=beam BEAM_SCALE=100K OUT="$RUN_ROOT/beam" \
-          NORMALIZED_DATA="$RUN_ROOT/beam/input/dataset.json" \
-          bash "$RM_ROOT/bash/run_benchmark.sh"; then
-        status=0
-      else
-        status=$?
-      fi
-      ;;
-    membench)
-      if BENCHMARK=membench OUT="$RUN_ROOT/membench" \
-          NORMALIZED_DATA="$RUN_ROOT/membench/input/dataset.json" \
-          bash "$RM_ROOT/bash/run_benchmark.sh"; then
-        status=0
-      else
-        status=$?
-      fi
-      ;;
-  esac
-  elapsed=$((SECONDS - started))
-  printf '%s\t%s\t%s\n' "$benchmark" "$status" "$elapsed" >> "$RUN_ROOT/status.tsv"
-  printf '%s: exit=%s, elapsed=%ss\n' "$benchmark" "$status" "$elapsed"
-  if ((status != 0)); then failed=1; fi
+    else
+      case "$benchmark" in
+        longmemeval)
+          if BASELINES="$stage" DATA="$LONGMEMEVAL_DATA" OUT="$RUN_ROOT/longmemeval" \
+              bash "$RM_ROOT/bash/run_longmemeval.sh"; then status=0; else status=$?; fi
+          ;;
+        beam)
+          if BASELINES="$stage" BENCHMARK=beam BEAM_SCALE=100K OUT="$RUN_ROOT/beam" \
+              NORMALIZED_DATA="$RUN_ROOT/beam/input/dataset.json" \
+              bash "$RM_ROOT/bash/run_benchmark.sh"; then status=0; else status=$?; fi
+          ;;
+        membench)
+          if BASELINES="$stage" BENCHMARK=membench OUT="$RUN_ROOT/membench" \
+              NORMALIZED_DATA="$RUN_ROOT/membench/input/dataset.json" \
+              bash "$RM_ROOT/bash/run_benchmark.sh"; then status=0; else status=$?; fi
+          ;;
+      esac
+    fi
+    elapsed=$((SECONDS - started))
+    printf '%s/%s\t%s\t%s\n' "$benchmark" "$stage" "$status" "$elapsed" >> "$RUN_ROOT/status.tsv"
+    printf '%s/%s: exit=%s, elapsed=%ss\n' "$benchmark" "$stage" "$status" "$elapsed"
+    if ((status != 0)); then failed=1; fi
+  done
 done
 
 printf '\nRun root: %s\nStatus file: %s/status.tsv\n' "$RUN_ROOT" "$RUN_ROOT"
