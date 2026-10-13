@@ -455,7 +455,7 @@ class BuildConfig:
     extractor_model: str
     verifier_model: str
     embedding_model: str
-    extractor_reasoning_effort: str = "minimal"
+    extractor_reasoning_effort: str = "none"
     verifier_reasoning_effort: str = "medium"
     max_session_chars: int = 12000
     extraction_items_per_call: int = 4

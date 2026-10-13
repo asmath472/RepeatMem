@@ -18,6 +18,7 @@ from typing import Any, Iterable
 
 SCHEMA = "repeatmem.retrieval-evaluation.v1"
 SUPPORTED_RETRIEVAL_SCHEMAS = {
+    "repeatmem.baseline-retrieval.v1",
     "repeatmem.comparison-retrieval.v1",
     "repeatmem.fusion-retrieval.v1",
 }
@@ -155,7 +156,9 @@ def summarize(rows: list[dict[str, Any]], condition: str, ks: list[int]) -> dict
 
 def evaluate(retrieval: dict[str, Any], questions: dict[str, dict[str, Any]], ks: list[int]) -> dict[str, Any]:
     if retrieval.get("schema_version") not in SUPPORTED_RETRIEVAL_SCHEMAS:
-        raise ValueError("Expected a RepeatMem comparison or fusion retrieval artifact.")
+        raise ValueError("Expected a RepeatMem baseline, comparison, or fusion retrieval artifact.")
+    baseline_only = retrieval["schema_version"] == "repeatmem.baseline-retrieval.v1"
+    condition_names = ("baseline",) if baseline_only else CONDITIONS
     rows, seen = [], set()
     for record in retrieval.get("records", []):
         question_id = str(record.get("question_id") or record.get("corpus_id") or "")
@@ -167,10 +170,15 @@ def evaluate(retrieval: dict[str, Any], questions: dict[str, dict[str, Any]], ks
         question = questions[question_id]
         oracle = dedupe(question.get("answer_session_ids") or [])
         conditions = {}
-        for condition in CONDITIONS:
-            result = (record.get("conditions") or {}).get(condition)
+        for condition in condition_names:
+            result = (
+                {"ranked_document_ids": record.get("baseline_ranked_document_ids")}
+                if baseline_only else (record.get("conditions") or {}).get(condition)
+            )
             if not isinstance(result, dict):
                 raise ValueError(f"Missing {condition} result for {question_id}")
+            if baseline_only and result["ranked_document_ids"] is None:
+                raise ValueError(f"Missing baseline ranking for {question_id}")
             ranked = ranked_document_ids(result, condition)
             conditions[condition] = {
                 "oracle_session_ids": oracle,
@@ -189,7 +197,7 @@ def evaluate(retrieval: dict[str, Any], questions: dict[str, dict[str, Any]], ks
         "baseline": retrieval.get("baseline"),
         "k_values": ks,
         "record_count": len(rows),
-        "summary": {condition: summarize(rows, condition, ks) for condition in CONDITIONS},
+        "summary": {condition: summarize(rows, condition, ks) for condition in condition_names},
         "records": rows,
     }
 

@@ -207,7 +207,7 @@ def aggregate_entity_index(
 @dataclass(frozen=True)
 class BuildConfig:
     extractor_model: str
-    extractor_reasoning_effort: str = "minimal"
+    extractor_reasoning_effort: str = "none"
     max_session_chars: int = 12000
     ner_max_completion_tokens: int = 512
     minimum_distinct_documents: int = 1

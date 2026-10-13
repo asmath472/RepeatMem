@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_MODEL = "gpt-5-mini"
+DEFAULT_MODEL = "gpt-6-luna"
 SYSTEM = """You are an expert evaluator. Compare two answers to the same question using only the supplied reference answer. Do not use external knowledge. Judge factual correctness before style. An answer that contradicts or invents facts beyond the reference must not win."""
 
 
@@ -90,7 +90,7 @@ def main() -> int:
     parser.add_argument("--run", required=True)
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"OpenAI judge model (default: {DEFAULT_MODEL}).")
-    parser.add_argument("--reasoning-effort", default="minimal")
+    parser.add_argument("--reasoning-effort", default="none")
     parser.add_argument("--submit", action="store_true")
     args = parser.parse_args()
     native, rrf = load(args.native_answers), load(args.rrf_answers)

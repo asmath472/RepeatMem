@@ -15,7 +15,7 @@ sampling. Only the `text` field is used; the TREC `title` field is excluded.
 The seed defaults to 42, so reruns select the same records. The default token
 counter is the Qwen3-30B-A3B-Instruct-2507
 tokenizer; change it with `TOKENIZER=...` if needed. The NER model defaults to
-`gpt-5-mini`, matching the RepeatMem construction default.
+`gpt-6-luna`, matching the RepeatMem construction default.
 
 For a smaller trial or the full datasets, use separate output directories:
 

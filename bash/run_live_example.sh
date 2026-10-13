@@ -10,8 +10,8 @@ RM_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 RM_PY="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
 INPUT="${INPUT:-$RM_ROOT/data/repeatmem_live_example/input.json}"
 OUT="${OUT:-$RM_ROOT/artifacts/longmemeval_ner_example}"
-KEY_GENERATOR_MODEL="${KEY_GENERATOR_MODEL:-${OPENIE_MODEL:-gpt-5-mini}}"
-SELECTOR_MODEL="${SELECTOR_MODEL:-gpt-5-mini}"
+KEY_GENERATOR_MODEL="${KEY_GENERATOR_MODEL:-${OPENIE_MODEL:-gpt-6-luna}}"
+SELECTOR_MODEL="${SELECTOR_MODEL:-gpt-6-luna}"
 USE_CACHE="${USE_CACHE:-0}"
 
 [[ -n "${OPENAI_API_KEY:-}" ]] || {

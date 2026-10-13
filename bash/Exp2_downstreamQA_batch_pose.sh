@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Create Batch JSONL files for all retrieval conditions and each model in MODELS.
-# Example: MODELS='gpt-5-nano gpt-5-mini' SUBMIT=1 bash bash/Exp2_downstreamQA_batch_pose.sh
+# Example: MODELS='gpt-6-luna gpt-6-luna' SUBMIT=1 bash bash/Exp2_downstreamQA_batch_pose.sh
 # Set SUBMIT=1 only when the files have been reviewed and should be uploaded.
 
 set -euo pipefail
@@ -10,7 +10,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 # environment by default so SUBMIT=1 can upload and create Batches.
 PYTHON="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
 ARTIFACTS="${ARTIFACT_ROOT:-$ROOT/artifacts}"
-MODELS="${MODELS:-gpt-5-nano}"
+MODELS="${MODELS:-gpt-6-luna}"
 
 [[ -x "$PYTHON" ]] || { echo "Python executable not found: $PYTHON" >&2; exit 1; }
 
@@ -39,7 +39,7 @@ for model in $MODELS; do
           --model "$model" \
           --context-top-k 5 \
           --max-completion-tokens 1024 \
-          --reasoning-effort minimal \
+          --reasoning-effort none \
           "${submit[@]}"
       done < <(find "$ARTIFACTS/$benchmark" -type f -path "*/fusion/$baseline/retrieval.json" -print0 2>/dev/null)
     done

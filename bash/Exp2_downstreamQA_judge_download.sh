@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
 ARTIFACTS="${ARTIFACT_ROOT:-$ROOT/artifacts}"
-MODELS="${MODELS:-gpt-5-nano}"
+MODELS="${MODELS:-gpt-6-luna}"
 for model in $MODELS; do
   find "$ARTIFACTS/downstreamqa/$model" -type f -name judge-batch.json -print0 |
   while IFS= read -r -d '' batch; do

@@ -21,7 +21,7 @@ from typing import Any, Iterable
 
 
 FUSION_SCHEMA = "repeatmem.fusion-retrieval.v1"
-DEFAULT_MODEL = "gpt-5-nano"
+DEFAULT_MODEL = "gpt-6-luna"
 SYSTEM_PROMPT = """You are a highly precise analytical assistant. Answer the question strictly based ONLY on the provided Context below.
 
 Strict Guidelines:

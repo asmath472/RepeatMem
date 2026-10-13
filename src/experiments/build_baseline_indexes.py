@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from .lightmem_compat import install_native_completion_compatibility
+
 BASELINES = ("a_mem", "mem0", "lightmem")
 AGENT_NAME_PARTS = {name: name for name in BASELINES}
 _NATIVE_WORKER_STATE: dict[str, Any] = {}
@@ -462,6 +464,7 @@ def _build_one_native_index(
     save_folder = Path(save_folder_text)
     memorydata_root = Path(state["memorydata_root"])
     os.chdir(memorydata_root)
+    install_native_completion_compatibility()
     if state["baseline"] == "a_mem" and state.get(
         "install_a_mem_embedding_compatibility", True
     ):

@@ -33,8 +33,14 @@ from .benchmark_data import (
     memorydata_runtime,
 )
 from .mem0_compat import install_mem0_response_compatibility
+from .lightmem_compat import (
+    install_client_completion_compatibility,
+    install_native_completion_compatibility,
+    install_lightmem_openai_compatibility,
+)
 from methods.common import (
     atomic_write_json,
+    canonical_longmemeval_sessions,
     dedupe,
     file_hash,
     load_json,
@@ -408,22 +414,23 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
 
 def _full_scan_documents(entry: dict[str, Any]) -> list[dict[str, Any]]:
-    """Render every raw session in one corpus; no construction-time index is used."""
+    """Render the same user-only sessions used to construct the RepeatMem corpus."""
     corpus_id = str(entry["question_id"])
-    sessions = entry.get("haystack_sessions") or []
-    session_ids = entry.get("haystack_session_ids") or []
-    dates = entry.get("haystack_dates") or []
-    if not (len(sessions) == len(session_ids) == len(dates)):
-        raise ValueError(f"Session field length mismatch: {corpus_id}")
+    sessions, _ = canonical_longmemeval_sessions(entry)
     documents = []
-    for index, (turns, session_id, date) in enumerate(zip(sessions, session_ids, dates)):
-        document_id = str(session_id)
+    for index, (turns, document_id, date) in enumerate(sessions):
+        user_turns = [
+            turn
+            for turn in (turns or [])
+            if isinstance(turn, dict)
+            and str(turn.get("role") or "").casefold() == "user"
+        ]
         documents.append(
             {
                 "document_id": document_id,
-                "date": str(date),
+                "date": date,
                 "order": index,
-                "text": render_session(document_id, str(date), turns or []),
+                "text": render_session(document_id, date, user_turns),
             }
         )
     if not documents:
@@ -504,7 +511,7 @@ def cmd_full_scan(args: argparse.Namespace) -> int:
     questions = flatten_questions(entries)
     fingerprint = stable_hash(
         {
-            "method": "full_scan_llm_v1",
+            "method": "full_scan_llm_user_only_v2",
             "dataset_sha256": file_hash(dataset_path),
             "safe_corpus_sha256": stable_hash(safe),
             "mapping_sha256": file_hash(mapping_path),
@@ -655,7 +662,7 @@ def cmd_full_scan(args: argparse.Namespace) -> int:
         "top_k": args.top_k,
         "full_scan_fingerprint": fingerprint,
         "full_scan_configuration": {
-            "method": "one_llm_relevance_judgment_per_raw_memory_session",
+            "method": "one_llm_relevance_judgment_per_user_only_memory_session",
             "model": args.model,
             "llm_provider": args.llm_provider,
             "base_url": args.base_url,
@@ -1179,6 +1186,9 @@ def _baseline_inference_process_entry(
         memorydata_root = Path(state["memorydata_root"])
         os.chdir(memorydata_root)
         _expose_memorydata_methods(memorydata_root)
+        install_native_completion_compatibility()
+        if state["baseline"] == "lightmem":
+            install_lightmem_openai_compatibility(memorydata_root)
         if state["baseline"] == "a_mem" and state.get(
             "install_a_mem_embedding_compatibility", True
         ):
@@ -1218,6 +1228,28 @@ def _baseline_inference_process_entry(
                 )
             ),
         )
+        if state["baseline"] == "lightmem":
+            # Native retrieval also generates an answer through MemoryData's
+            # outer agent client, separate from LightMem's extraction manager.
+            install_client_completion_compatibility(agent.client)
+        if os.environ.get("RETRIEVAL_ONLY") == "1":
+            # Memorization is complete. Skip only the native answer call and
+            # retain each handler's retrieval, timing, and provenance output.
+            if state["baseline"] == "a_mem":
+                agent.a_mem.ask_with_retrieved_context = lambda *args, **kwargs: ""
+            elif state["baseline"] == "mem0":
+                from types import SimpleNamespace
+
+                agent.client.chat.completions.create = lambda *args, **kwargs: (
+                    SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content=""))],
+                        usage=SimpleNamespace(prompt_tokens=0, completion_tokens=0),
+                    )
+                )
+            elif state["baseline"] == "lightmem":
+                agent._generate_answer_from_memories = (
+                    lambda *args, **kwargs: ("", 0, 0)
+                )
         records = []
         query_index = state["query_offsets"][context_index]
         wanted_question_ids = state["wanted_question_ids"]
@@ -2722,7 +2754,7 @@ def parser() -> argparse.ArgumentParser:
     full_scan.add_argument("--model", required=True, help="LLM relevance-judge model")
     full_scan.add_argument("--top-k", type=int, default=10)
     full_scan.add_argument("--workers", type=int, default=8)
-    full_scan.add_argument("--reasoning-effort", default="minimal")
+    full_scan.add_argument("--reasoning-effort", default="none")
     full_scan.add_argument("--max-completion-tokens", type=int, default=256)
     full_scan.add_argument(
         "--reuse-result", action="store_true",
@@ -2743,7 +2775,7 @@ def parser() -> argparse.ArgumentParser:
         "--key-generator-model",
         "--extractor-model",
         dest="extractor_model",
-        default="gpt-5-mini",
+        default="gpt-6-luna",
         metavar="MODEL",
         help="Model used for NER-only key generation",
     )
@@ -2751,7 +2783,7 @@ def parser() -> argparse.ArgumentParser:
         "--key-generator-reasoning-effort",
         "--extractor-reasoning-effort",
         dest="extractor_reasoning_effort",
-        default="minimal",
+        default="none",
         metavar="EFFORT",
     )
     build.add_argument("--max-session-chars", type=int, default=12000)
@@ -2824,8 +2856,8 @@ def parser() -> argparse.ArgumentParser:
     augment.add_argument("--baseline-retrieval", type=Path, required=True)
     augment.add_argument("--output-root", type=Path, required=True)
     augment.add_argument("--top-k", type=int)
-    augment.add_argument("--selector-model", default="gpt-5-mini")
-    augment.add_argument("--selector-reasoning-effort", default="minimal")
+    augment.add_argument("--selector-model", default="gpt-6-luna")
+    augment.add_argument("--selector-reasoning-effort", default="none")
     augment.add_argument("--selector-max-completion-tokens", type=int, default=2000)
     augment.add_argument("--selector-validation-retries", type=int, default=1)
     augment.add_argument(
@@ -2853,7 +2885,7 @@ def parser() -> argparse.ArgumentParser:
     answer.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
     answer.add_argument("--retrieval", type=Path, required=True)
     answer.add_argument("--output-root", type=Path, required=True)
-    answer.add_argument("--answer-model", default="gpt-5-mini")
+    answer.add_argument("--answer-model", default="gpt-6-luna")
     answer.add_argument("--answer-reasoning-effort", default="medium")
     answer.add_argument("--answer-max-completion-tokens", type=int, default=1000)
     answer.add_argument("--force", action="store_true")

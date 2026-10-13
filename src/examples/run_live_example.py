@@ -32,9 +32,9 @@ def parse_args() -> argparse.Namespace:
         "--key-generator-model",
         "--openie-model",
         dest="key_generator_model",
-        default="gpt-5-mini",
+        default="gpt-6-luna",
     )
-    parser.add_argument("--selector-model", default="gpt-5-mini")
+    parser.add_argument("--selector-model", default="gpt-6-luna")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--base-url")
     parser.add_argument("--workers", type=int, default=3)
@@ -61,7 +61,7 @@ def main() -> int:
     client = OpenAIClient(api_key=api_key, base_url=args.base_url, retries=3)
     config = BuildConfig(
         extractor_model=args.key_generator_model,
-        extractor_reasoning_effort="minimal",
+        extractor_reasoning_effort="none",
         workers=args.workers,
     )
     builder = RepeatIndexBuilder(
@@ -84,7 +84,7 @@ def main() -> int:
         query=str(payload["query"]),
         client=client,
         model=args.selector_model,
-        reasoning_effort="minimal",
+        reasoning_effort="none",
         max_completion_tokens=512,
     )
     document_ids = [str(row["document_id"]) for row in documents]
