@@ -7,9 +7,9 @@ set -euo pipefail
 trap 'printf "\nExecution failed. Check line %s.\n" "$LINENO" >&2' ERR
 
 RM_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-RM_PY="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
+RM_PY="${RM_PY:-./.venv/bin/python}"
 BENCHMARK="${1:-${BENCHMARK:-}}"
-SOURCE_ROOT="${BENCHMARK_ROOT:-/mnt/disk1/shan/AgentMemoryBench}"
+SOURCE_ROOT="${BENCHMARK_ROOT:-./AgentMemoryBench}"
 LIMIT="${LIMIT:-0}"
 REUSE_BASELINE_RESULTS="${REUSE_BASELINE_RESULTS:-1}"
 

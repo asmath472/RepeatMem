@@ -65,10 +65,10 @@ from methods.meminference import (
 
 
 DEFAULT_DATASET = Path(
-    "/mnt/disk1/shan/AgentMemoryBench/LongMemEval/data/longmemeval_s_cleaned.json"
+    "./AgentMemoryBench/LongMemEval/data/longmemeval_s_cleaned.json"
 )
-DEFAULT_MEMORYDATA = Path("/mnt/disk1/shan/AgentMemory/MemoryData")
-DEFAULT_PYTHON = Path("/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python")
+DEFAULT_MEMORYDATA = Path("./MemoryData")
+DEFAULT_PYTHON = Path("./.venv/bin/python")
 BASELINES = ("a_mem", "mem0", "lightmem")
 BASELINE_AGENT_MARKERS = {"a_mem": "a_mem", "mem0": "mem0", "lightmem": "lightmem"}
 _BASELINE_INFERENCE_WORKER_STATE: dict[str, Any] = {}

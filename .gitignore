@@ -220,12 +220,10 @@ __marimo__/
 
 RESEARCH.md 
 /data/*
-# !/data/repeatmem_live_example/
-# !/data/repeatmem_live_example/input.json
 /artifacts/*
 /artifacts_archive/*
 /paper/*
-# !/paper/Gain_analysis.md
 /tests/*
 
 /AgentMemoryBench/*
+/MemoryData/*

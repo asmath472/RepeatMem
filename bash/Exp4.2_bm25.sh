@@ -10,14 +10,14 @@ PYTHON="${RM_PY:-python3}"
 ARTIFACTS="${ARTIFACT_ROOT:-$ROOT/artifacts}"
 BENCHMARKS="${BENCHMARKS:-longmemeval beam membench}"
 TOP_K="${TOP_K:-30}"
-BENCHMARK_ROOT="${BENCHMARK_ROOT:-/mnt/disk1/shan/AgentMemoryBench}"
+BENCHMARK_ROOT="${BENCHMARK_ROOT:-./AgentMemoryBench}"
 K1="${K1:-1.2}"
 B="${B:-0.75}"
 FUSE_REPEATMEM="${FUSE_REPEATMEM:-0}"
 
 LONGMEMEVAL_DATA="${LONGMEMEVAL_DATA:-$BENCHMARK_ROOT/LongMemEval/data/longmemeval_s_cleaned.json}"
-BEAM_DATA="${BEAM_DATA:-$ARTIFACTS/beam/100K-all/input/dataset.json}"
-MEMBENCH_DATA="${MEMBENCH_DATA:-$ARTIFACTS/membench/smoke-aggregative/input/dataset.json}"
+BEAM_DATA="${BEAM_DATA:-$ARTIFACTS/beam/input/dataset.json}"
+MEMBENCH_DATA="${MEMBENCH_DATA:-$ARTIFACTS/membench/input/dataset.json}"
 
 command -v "$PYTHON" >/dev/null 2>&1 || { echo "Python executable not found: $PYTHON" >&2; exit 1; }
 [[ "$TOP_K" =~ ^[1-9][0-9]*$ ]] || { echo "TOP_K must be a positive integer." >&2; exit 1; }

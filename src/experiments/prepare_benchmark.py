@@ -11,7 +11,7 @@ from typing import Sequence
 from .benchmark_data import load_beam, load_membench, write_normalized
 
 
-DEFAULT_ROOT = Path("/mnt/disk1/shan/AgentMemoryBench")
+DEFAULT_ROOT = Path("./AgentMemoryBench")
 
 
 def _csv(value: str | None) -> list[str]:

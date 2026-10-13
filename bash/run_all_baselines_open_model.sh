@@ -14,9 +14,9 @@
 set -euo pipefail
 
 RM_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-RM_PY="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
-MD_ROOT="${MD_ROOT:-/mnt/disk1/shan/AgentMemory/MemoryData}"
-BENCHMARK_ROOT="${BENCHMARK_ROOT:-/mnt/disk1/shan/AgentMemoryBench}"
+RM_PY="${RM_PY:-./.venv/bin/python}"
+MD_ROOT="${MD_ROOT:-./MemoryData}"
+BENCHMARK_ROOT="${BENCHMARK_ROOT:-./AgentMemoryBench}"
 CONFIG_ROOT="${CONFIG_ROOT:-$RM_ROOT/artifacts/workload-analysis-test-set/configs}"
 OPEN_MODEL="${OPEN_MODEL:-Qwen/Qwen2.5-3B-Instruct}"
 EMBEDDING_MODEL="${EMBEDDING_MODEL:-BAAI/bge-m3}"

@@ -3,7 +3,7 @@
 Run from any directory; only Python's standard library is required:
 
 ```bash
-python3 /mnt/disk1/shan/RepeatMem/src/experiments/exp4.5_hamming/main.py
+python3 ./src/experiments/exp4.5_hamming/main.py
 ```
 
 Use `--artifacts-root`, `--output-root`, `--benchmarks beam`, or

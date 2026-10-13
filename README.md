@@ -9,6 +9,7 @@ Set up the uv environment with the following commands:
 
 ```bash
 uv venv
+source .venv/bin/activate
 uv pip install -r requirements.txt
 ```
 
@@ -21,7 +22,12 @@ cd MemoryData
 git checkout bdbe698
 ```
 
-Replace `RepeatMem/MemoryData/config` with the contents of the `config` directory in the released benchmark data (delete the original directory and overwrite it).
+**Patches for MemoryData**
+우리는 MemoryData 에 우리 실험 목적에 맞게 패치를 진행했다. 다음 절차에 따라 MemoryData 에 패치를 진행하라
+1. Replace `RepeatMem/MemoryData/config` with the contents of the `AgentMemoryBench/MemoryData-patches/config` directory in the released benchmark data (delete the original directory and overwrite it).
+2. Move `AgentMemoryBench/MemoryData-patches/longmemeval` to `RepeatMem/MemoryData/benchmark/longmemeval`.
+3. Replace `MemoryData/benchmark/memoryagentbench/loader.py` with `AgentMemoryBench/MemoryData-patches/loader.py`
+4. Replace `MemoryData/methods/a_mem/source/a_mem/memory_layer.py` with `AgentMemoryBench/MemoryData-patches/memory_layer.py`
 
 The project directory should be structured as follows:
 
@@ -75,7 +81,7 @@ In our experiments, we used 2 GPUs to serve the LLM. To use a single GPU, omit t
 Run the following command to perform retrieval with the open models:
 
 ```bash
-bash bash/Overall_retrieval.sh
+bash bash/run_all_baselines_open_model.sh
 ```
 
 ### Exp 3. Downstream QA

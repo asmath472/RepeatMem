@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 # Match the pose script: this environment includes the OpenAI Python SDK.
-PYTHON="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
+PYTHON="${RM_PY:-./.venv/bin/python}"
 ARTIFACTS="${ARTIFACT_ROOT:-$ROOT/artifacts}"
 MODELS="${MODELS:-gpt-6-luna}"
 

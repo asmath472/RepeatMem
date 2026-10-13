@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHON="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
+PYTHON="${RM_PY:-./.venv/bin/python}"
 ARTIFACTS="${ARTIFACT_ROOT:-$ROOT/artifacts}"
 MODELS="${MODELS:-gpt-6-luna}"
 for model in $MODELS; do

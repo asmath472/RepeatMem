@@ -28,9 +28,9 @@ trap 'printf "\nExecution failed. Check line %s.\n" "$LINENO" >&2' ERR
 # ── 1. Run configuration ──────────────────────────────────────────────
 # Environment variables override the defaults below.
 RM_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-RM_PY="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
-MD_ROOT="${MD_ROOT:-/mnt/disk1/shan/AgentMemory/MemoryData}"
-DATA="${DATA:-/mnt/disk1/shan/AgentMemoryBench/LongMemEval/data/longmemeval_s_cleaned.json}"
+RM_PY="${RM_PY:-./.venv/bin/python}"
+MD_ROOT="${MD_ROOT:-./MemoryData}"
+DATA="${DATA:-./AgentMemoryBench/LongMemEval/data/longmemeval_s_cleaned.json}"
 # Set BASELINE_INDEX_MANIFEST='' to let each native baseline build/reuse its
 # own indexes. LongMemEval keeps the existing catalog as its default.
 BASELINE_INDEX_MANIFEST="${BASELINE_INDEX_MANIFEST-$RM_ROOT/artifacts/baseline_indexes/longmemeval_s/manifest.json}"

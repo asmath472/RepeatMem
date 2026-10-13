@@ -57,5 +57,5 @@ re-export module.
 Run the existing regression suite from the repository root:
 
 ```bash
-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python -m unittest discover -s src -v
+./.venv/bin/python -m unittest discover -s src -v
 ```

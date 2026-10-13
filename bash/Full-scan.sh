@@ -15,9 +15,9 @@
 set -euo pipefail
 
 RM_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-RM_PY="${RM_PY:-/mnt/disk1/shan/miniconda3/envs/memory-bench/bin/python}"
+RM_PY="${RM_PY:-./.venv/bin/python}"
 ARTIFACTS="${ARTIFACT_ROOT:-$RM_ROOT/artifacts}"
-BENCHMARK_ROOT="${BENCHMARK_ROOT:-/mnt/disk1/shan/AgentMemoryBench}"
+BENCHMARK_ROOT="${BENCHMARK_ROOT:-./AgentMemoryBench}"
 LONGMEMEVAL_DATA="${LONGMEMEVAL_DATA:-$BENCHMARK_ROOT/LongMemEval/data/longmemeval_s_cleaned.json}"
 BEAM_DATA="${BEAM_DATA:-$ARTIFACTS/beam/input/dataset.json}"
 MEMBENCH_DATA="${MEMBENCH_DATA:-$ARTIFACTS/membench/input/dataset.json}"
