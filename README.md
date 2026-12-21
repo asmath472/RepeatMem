@@ -2,6 +2,8 @@
 
 This is the official repository of RepeatMem.
 
+![RepeatMem Overview](assets/main-figure.png)
+
 ## Quick Setup
 
 Place `seed-datasets.tar.gz` in the repository root (or provide its download URL via `SEED_URL`) and run:
