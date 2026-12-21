@@ -6,7 +6,7 @@ This is the official repository of RepeatMem.
 
 ## Quick Setup
 
-Place `seed-datasets.tar.gz` in the repository root (or provide its download URL via `SEED_URL`) and run:
+Run the initialization script from the repository root:
 
 ```bash
 bash init.sh
@@ -14,7 +14,7 @@ bash init.sh
 
 `init.sh` automatically performs all setup steps:
 1. Creates and syncs the Python virtual environment using `uv sync` (`pyproject.toml` + `uv.lock`).
-2. Extracts `seed-datasets.tar.gz` into `AgentMemoryBench/`, providing:
+2. Downloads `seed-datasets.tar.gz` from the [`Dataset` GitHub Release](https://github.com/asmath472/RepeatMem/releases/tag/Dataset) (if not already present locally), verifies its SHA-256 checksum, and extracts it into `AgentMemoryBench/`, providing:
    - **LongMemEval-S** (`AgentMemoryBench/LongMemEval/data/longmemeval_s_cleaned.json`, MIT)
    - **BEAM 100K** (`AgentMemoryBench/BEAM/chats/100K/`, MIT)
    - **MemBench FirstAgent Aggregative** (`AgentMemoryBench/Membench/MemData/FirstAgent/aggregative.json`, MIT)

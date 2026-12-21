@@ -10,7 +10,8 @@
 #
 # Optional environment variables:
 #   SEED_ARCHIVE=/path/to/seed-datasets.tar.gz   (default: ./seed-datasets.tar.gz)
-#   SEED_URL=https://.../seed-datasets.tar.gz    (download archive if missing locally)
+#   SEED_URL=https://.../seed-datasets.tar.gz    (default: GitHub Release Dataset)
+#   SEED_SHA256=<sha256>                         (set empty to skip checksum check)
 #   FORCE_EXTRACT=1                              (re-extract seed-datasets.tar.gz)
 #   SKIP_UV=1                                    (skip `uv sync`)
 
@@ -18,7 +19,8 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SEED_ARCHIVE="${SEED_ARCHIVE:-$ROOT/seed-datasets.tar.gz}"
-SEED_URL="${SEED_URL:-}"
+SEED_URL="${SEED_URL:-https://github.com/asmath472/RepeatMem/releases/download/Dataset/seed-datasets.tar.gz}"
+SEED_SHA256="${SEED_SHA256-fa93693391b0db1e2acb3af6fcd3d54dfbd648f2e8f73be07482ebe90446a9b6}"
 FORCE_EXTRACT="${FORCE_EXTRACT:-0}"
 SKIP_UV="${SKIP_UV:-0}"
 MEMORYDATA_REPO="${MEMORYDATA_REPO:-https://github.com/OpenDataBox/MemoryData.git}"
@@ -64,6 +66,23 @@ if [[ "$need_extract" == "1" ]]; then
     else
       echo "Seed archive not found: $SEED_ARCHIVE" >&2
       echo "Place seed-datasets.tar.gz in the repository root, or set SEED_ARCHIVE / SEED_URL." >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "$SEED_SHA256" ]]; then
+    printf 'Verifying SHA-256 checksum of %s...\n' "$SEED_ARCHIVE"
+    if command -v sha256sum >/dev/null 2>&1; then
+      actual_sha256="$(sha256sum "$SEED_ARCHIVE" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      actual_sha256="$(shasum -a 256 "$SEED_ARCHIVE" | awk '{print $1}')"
+    else
+      echo "Neither sha256sum nor shasum is available; cannot verify checksum." >&2
+      exit 1
+    fi
+    if [[ "$actual_sha256" != "$SEED_SHA256" ]]; then
+      echo "SHA-256 mismatch for $SEED_ARCHIVE:" >&2
+      echo "  expected: $SEED_SHA256" >&2
+      echo "  actual:   $actual_sha256" >&2
       exit 1
     fi
   fi
