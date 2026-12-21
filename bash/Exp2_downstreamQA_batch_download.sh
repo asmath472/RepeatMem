@@ -22,5 +22,3 @@ for model in $MODELS; do
       --manifest "$manifest"
   done
 done
-
-bash "$ROOT/bash/Exp2_downstreamQA_f1_report.sh"

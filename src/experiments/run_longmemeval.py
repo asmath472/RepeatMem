@@ -3,8 +3,7 @@
 """Run staged memory-benchmark comparisons for A-Mem, Mem0, LightMem, and RepeatMem.
 
 Prepare a construction-safe corpus, build its entity index, run or import native
-baseline retrieval, augment retrieval, generate paired answers, and evaluate.
-Both answer conditions use raw sessions under the same document budget.
+baseline retrieval, and augment retrieval with RepeatMem.
 """
 
 from __future__ import annotations
@@ -54,13 +53,11 @@ from methods.memconstruct import (
     BuildConfig,
     RepeatIndexBuilder,
     build_index_payload,
-    convert_legacy_index,
 )
 from methods.meminference import (
     SELECTION_LANGUAGE,
     RepeatIndex,
     compose_retrieval,
-    validate_selected_entity_ids,
 )
 
 
@@ -79,10 +76,6 @@ other sessions exist. Return JSON only: {\"relevance_score\": 0|1|2|3|4,
 \"is_relevant\": true|false, \"rationale\": \"brief evidence-based reason\"}.
 Score 4 for direct answer evidence, 3 for strong necessary supporting evidence, 2 for
 plausibly useful evidence, 1 for weak topical overlap, and 0 for no useful evidence."""
-ANSWER_SYSTEM = """You answer questions using only the retrieved conversation sessions.
-Integrate evidence across sessions, preserve entity identity and conditions, compare dates when
-needed, and deduplicate repeated facts. If the retrieved sessions are insufficient, say so
-briefly. Answer as concisely as possible."""
 
 
 def utc_now() -> str:
@@ -748,30 +741,6 @@ def cmd_build(args: argparse.Namespace) -> int:
         flush=True,
     )
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
-    return 0
-
-
-def cmd_import_legacy_index(args: argparse.Namespace) -> int:
-    safe = load_json(args.safe_corpus)
-    payload = convert_legacy_index(
-        load_json(args.legacy_index),
-        safe,
-        legacy_opaque=load_json(args.legacy_opaque_corpus),
-    )
-    atomic_write_json(args.output_index, payload)
-    report = {
-        "created_at": utc_now(),
-        "stage": "import_memorydata_repeatmem_index",
-        "legacy_index": str(args.legacy_index.resolve()),
-        "legacy_index_sha256": file_hash(args.legacy_index),
-        "legacy_opaque_corpus": str(args.legacy_opaque_corpus.resolve()),
-        "legacy_opaque_corpus_sha256": file_hash(args.legacy_opaque_corpus),
-        "output_index": str(args.output_index.resolve()),
-        "index_sha256": file_hash(args.output_index),
-        "safe_corpus_sha256": stable_hash(safe),
-    }
-    atomic_write_json(args.output_index.with_suffix(".manifest.json"), report)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1894,7 +1863,7 @@ def load_replay_selections(
     path: Path,
     *,
     expected_provenance: dict[str, Any] | None = None,
-) -> dict[str, list[str] | str]:
+) -> dict[str, str]:
     payload = load_json(path)
     if expected_provenance is not None:
         if not isinstance(payload, dict):
@@ -1920,18 +1889,16 @@ def load_replay_selections(
     if isinstance(payload, dict) and isinstance(payload.get("selections"), dict):
         payload = payload["selections"]
     if not isinstance(payload, dict):
-        raise ValueError("Selection replay must be a corpus_id -> entity_ids object")
-    result: dict[str, list[str] | str] = {}
+        raise ValueError("Selection replay must be a question_id -> expression object")
+    result: dict[str, str] = {}
     for key, value in payload.items():
         if isinstance(value, dict):
             value = value.get("selection_expression")
         if isinstance(value, str) and value.strip():
             result[str(key)] = value.strip()
-        elif isinstance(value, list):
-            result[str(key)] = dedupe(value)
         else:
             raise ValueError(
-                f"Selection replay value must be an expression string or entity ID list: {key}"
+                f"Selection replay value must be a selection_expression string: {key}"
             )
     return result
 
@@ -2042,7 +2009,7 @@ def cmd_augment(args: argparse.Namespace) -> int:
     client = require_client(args) if missing_selection_ids else None
     output_root = args.output_root.expanduser().resolve()
     records = []
-    replay_selections: dict[str, list[str] | str] = dict(replay)
+    replay_selections: dict[str, str] = dict(replay)
     progress = tqdm(
         questions,
         desc=(
@@ -2061,47 +2028,32 @@ def cmd_augment(args: argparse.Namespace) -> int:
         rows = index.rows(corpus_id)
         if question_id in replay:
             replay_selection = replay[question_id]
-            if isinstance(replay_selection, str):
-                evaluation = index.evaluate_expression(
-                    corpus_id=corpus_id,
-                    expression=replay_selection,
-                )
-                selected = list(evaluation.referenced_entity_ids)
-                selected_opaque = list(evaluation.ranked_document_ids)
-                selection_ranking = list(evaluation.ranking_details)
-                selection_expression = evaluation.expression
-                selection_trace = {
-                    "stage": "repeatmem_query_selection_expression",
-                    "selection_language": SELECTION_LANGUAGE,
-                    "selector_called": False,
-                    "replayed": True,
-                    "selection_replay": str(replay_source),
-                    "selection_expression": selection_expression,
-                    "selected_entity_ids": selected,
-                    "referenced_entity_ids": selected,
-                    "positive_entity_ids": list(evaluation.positive_entity_ids),
-                    "negative_entity_ids": list(evaluation.negative_entity_ids),
-                    "truth_cubes": list(evaluation.truth_cubes),
-                    "strict_selected_opaque_document_ids": list(
-                        evaluation.document_ids
-                    ),
-                    "repeatmem_ranking": list(evaluation.ranking_details),
-                    "selected_opaque_document_ids": selected_opaque,
-                }
-            else:
-                selected = replay_selection
-                validate_selected_entity_ids({"related_entity_ids": selected}, rows)
-                selected_opaque = None
-                selection_ranking = None
-                selection_expression = None
-                selection_trace = {
-                    "stage": "repeatmem_query_entity_selection",
-                    "selector_called": False,
-                    "replayed": True,
-                    "legacy_entity_union_replay": True,
-                    "selection_replay": str(replay_source),
-                    "selected_entity_ids": selected,
-                }
+            evaluation = index.evaluate_expression(
+                corpus_id=corpus_id,
+                expression=replay_selection,
+            )
+            selected = list(evaluation.referenced_entity_ids)
+            selected_opaque = list(evaluation.ranked_document_ids)
+            selection_ranking = list(evaluation.ranking_details)
+            selection_expression = evaluation.expression
+            selection_trace = {
+                "stage": "repeatmem_query_selection_expression",
+                "selection_language": SELECTION_LANGUAGE,
+                "selector_called": False,
+                "replayed": True,
+                "selection_replay": str(replay_source),
+                "selection_expression": selection_expression,
+                "selected_entity_ids": selected,
+                "referenced_entity_ids": selected,
+                "positive_entity_ids": list(evaluation.positive_entity_ids),
+                "negative_entity_ids": list(evaluation.negative_entity_ids),
+                "truth_cubes": list(evaluation.truth_cubes),
+                "strict_selected_opaque_document_ids": list(
+                    evaluation.document_ids
+                ),
+                "repeatmem_ranking": list(evaluation.ranking_details),
+                "selected_opaque_document_ids": selected_opaque,
+            }
         else:
             assert client is not None
             try:
@@ -2260,457 +2212,6 @@ def cmd_augment(args: argparse.Namespace) -> int:
     return 0
 
 
-def answer_messages(
-    entry: dict[str, Any], document_ids: Sequence[str]
-) -> list[dict[str, str]]:
-    ids = entry.get("haystack_session_ids") or []
-    dates = entry.get("haystack_dates") or []
-    sessions = entry.get("haystack_sessions") or []
-    if not (len(ids) == len(dates) == len(sessions)):
-        raise ValueError(f"LongMemEval session mismatch: {entry.get('question_id')}")
-    session_by_id = {
-        str(session_id): render_session(
-            str(session_id), str(dates[index]), sessions[index]
-        )
-        for index, session_id in enumerate(ids)
-    }
-    unknown = set(document_ids) - set(session_by_id)
-    if unknown:
-        raise ValueError(f"Answer document IDs missing from dataset: {sorted(unknown)}")
-    evidence = "\n\n".join(session_by_id[value] for value in document_ids)
-    prompt = (
-        "Retrieved conversation sessions:\n\n"
-        f"{evidence or '(No sessions retrieved.)'}\n\n"
-        f"{build_question_query(entry)}\n\n"
-        "Answer:"
-    )
-    return [
-        {"role": "system", "content": ANSWER_SYSTEM},
-        {"role": "user", "content": prompt},
-    ]
-
-
-def cmd_answer(args: argparse.Namespace) -> int:
-    retrieval = load_json(args.retrieval)
-    if retrieval.get("schema_version") != "repeatmem.comparison-retrieval.v1":
-        raise ValueError("Unsupported comparison retrieval schema")
-    dataset_path = args.dataset.expanduser().resolve()
-    if retrieval.get("dataset_sha256") != file_hash(dataset_path):
-        raise ValueError("Answer dataset hash mismatch")
-    dataset = load_dataset(dataset_path)
-    by_id = {
-        str(row["question_id"]): row for row in flatten_questions(dataset)
-    }
-    client = require_client(args)
-    output_root = args.output_root.expanduser().resolve()
-    records = []
-    for record in retrieval["records"]:
-        question_id = str(record.get("question_id") or record["corpus_id"])
-        corpus_id = record["corpus_id"]
-        entry = by_id[question_id]
-        results: dict[str, Any] = {}
-        prompt_cache: dict[str, tuple[str, dict[str, Any]]] = {}
-        for condition in ("baseline", "baseline_repeatmem"):
-            document_ids = record["conditions"][condition]["document_ids"]
-            ranked_document_ids = record["conditions"][condition][
-                "ranked_document_ids"
-            ]
-            messages = answer_messages(entry, document_ids)
-            prompt_sha = stable_hash(messages)
-            result_path = output_root / condition / question_id / "result.json"
-            if result_path.is_file() and not args.force:
-                cached = load_json(result_path)
-                if (
-                    cached.get("prompt_sha256") == prompt_sha
-                    and cached.get("model") == args.answer_model
-                    and cached.get("reasoning_effort")
-                    == args.answer_reasoning_effort
-                    and cached.get("max_completion_tokens")
-                    == args.answer_max_completion_tokens
-                    and cached.get("ranked_document_ids") == ranked_document_ids
-                ):
-                    results[condition] = cached
-                    prompt_cache[prompt_sha] = (
-                        str(cached["prediction"]),
-                        {"reused_from_disk": True},
-                    )
-                    continue
-            if prompt_sha in prompt_cache:
-                prediction, source_trace = prompt_cache[prompt_sha]
-                trace = {
-                    "stage": "repeatmem_answer",
-                    "reused_identical_prompt": True,
-                    "source_trace": source_trace,
-                }
-            else:
-                prediction, trace = client.chat(
-                    stage="repeatmem_answer",
-                    model=args.answer_model,
-                    messages=messages,
-                    max_completion_tokens=args.answer_max_completion_tokens,
-                    reasoning_effort=args.answer_reasoning_effort,
-                    json_mode=False,
-                )
-                prompt_cache[prompt_sha] = (prediction, trace)
-            result = {
-                "question_id": question_id,
-                "corpus_id": corpus_id,
-                "baseline": retrieval["baseline"],
-                "condition": condition,
-                "model": args.answer_model,
-                "reasoning_effort": args.answer_reasoning_effort,
-                "max_completion_tokens": args.answer_max_completion_tokens,
-                "document_ids": document_ids,
-                "ranked_document_ids": ranked_document_ids,
-                "prompt_sha256": prompt_sha,
-                "messages": messages,
-                "prediction": prediction,
-                "trace": trace,
-                "repeatmem_entity_values_in_prompt": False,
-            }
-            atomic_write_json(result_path, result)
-            results[condition] = result
-        records.append(
-            {
-                "question_id": question_id,
-                "corpus_id": corpus_id,
-                "conditions": results,
-            }
-        )
-    payload = {
-        "schema_version": "repeatmem.answers.v1",
-        "created_at": utc_now(),
-        "baseline": retrieval["baseline"],
-        "dataset": str(dataset_path),
-        "dataset_sha256": file_hash(dataset_path),
-        "retrieval": str(args.retrieval.resolve()),
-        "retrieval_sha256": file_hash(args.retrieval),
-        "answer_model": args.answer_model,
-        "answer_reasoning_effort": args.answer_reasoning_effort,
-        "same_answer_configuration": True,
-        "records": records,
-    }
-    atomic_write_json(output_root / "answers.json", payload)
-    print(
-        json.dumps(
-            {"output": str(output_root / "answers.json"), "records": len(records)},
-            indent=2,
-        )
-    )
-    return 0
-
-
-def retrieval_metrics(
-    retrieved: Sequence[str], oracle: Sequence[str]
-) -> dict[str, Any]:
-    retrieved = dedupe(retrieved)
-    oracle = dedupe(oracle)
-    retrieved_set = set(retrieved)
-    oracle_set = set(oracle)
-    hits = [value for value in oracle if value in retrieved_set]
-    dcg = sum(
-        1.0 / math.log2(rank + 1)
-        for rank, document_id in enumerate(retrieved[:10], start=1)
-        if document_id in oracle_set
-    )
-    ideal_hits = min(len(oracle), min(10, len(retrieved)))
-    ideal_dcg = sum(
-        1.0 / math.log2(rank + 1) for rank in range(1, ideal_hits + 1)
-    )
-    return {
-        "oracle_session_ids": oracle,
-        "retrieved_session_ids": retrieved,
-        "oracle_hits": hits,
-        "oracle_misses": [value for value in oracle if value not in retrieved_set],
-        "oracle_recall": len(hits) / len(oracle) if oracle else None,
-        "ndcg_at_10": dcg / ideal_dcg if oracle and ideal_dcg else None,
-        "oracle_precision": (
-            len(hits) / len(retrieved)
-            if retrieved
-            else (1.0 if not oracle else 0.0)
-        ),
-        "full_coverage": oracle_set.issubset(retrieved_set),
-        "any_hit": bool(oracle_set & retrieved_set),
-        "retrieved_session_count": len(retrieved),
-    }
-
-
-def _memorydata_metrics(memorydata_root: Path):
-    root = str(memorydata_root.resolve())
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    try:
-        from utils.eval_other_utils import calculate_metrics
-    except Exception as exc:
-        raise RuntimeError(
-            "Could not import MemoryData's evaluation metrics; use its Python environment."
-        ) from exc
-    return calculate_metrics
-
-
-def _choice_label(value: Any) -> str:
-    text = str(value or "").strip().upper()
-    if text in {"A", "B", "C", "D"}:
-        return text
-    match = re.search(r"(?:^|[^A-Z])([ABCD])(?:[^A-Z]|$)", text)
-    return match.group(1) if match else ""
-
-
-def _beam_rubric_metrics(
-    *,
-    client: OpenAIClient,
-    args: argparse.Namespace,
-    question: dict[str, Any],
-    prediction: str,
-) -> dict[str, Any]:
-    rubric = [str(item) for item in question.get("rubric") or [] if str(item).strip()]
-    judgments = []
-    for criterion in rubric:
-        prompt = (
-            "Question:\n"
-            f"{question.get('question', '')}\n\n"
-            "Rubric criterion:\n"
-            f"{criterion}\n\n"
-            "Response to evaluate:\n"
-            f"{prediction}\n\n"
-            "Judge semantic compliance, including negative constraints. "
-            "Return JSON with score (1.0, 0.5, or 0.0) and reason."
-        )
-        parsed, trace = client.chat_json(
-            stage="beam_rubric_judge",
-            model=args.judge_model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are the BEAM rubric evaluator. Be style-neutral and "
-                        "judge only whether the response answers the question and "
-                        "satisfies the supplied criterion."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            max_completion_tokens=args.judge_max_completion_tokens,
-            reasoning_effort=args.judge_reasoning_effort,
-        )
-        score = float(parsed.get("score"))
-        if score not in (0.0, 0.5, 1.0):
-            raise ValueError(f"Invalid BEAM judge score: {score}")
-        judgments.append(
-            {
-                "criterion": criterion,
-                "score": score,
-                "reason": str(parsed.get("reason") or ""),
-                "trace": trace,
-            }
-        )
-    return {
-        "beam_rubric_score": (
-            statistics.fmean(row["score"] for row in judgments)
-            if judgments
-            else None
-        ),
-        "beam_rubric_judgments": judgments,
-    }
-
-
-def summarize(
-    rows: Sequence[dict[str, Any]], condition: str
-) -> dict[str, Any]:
-    subset = [row["conditions"][condition] for row in rows]
-    metric_names = sorted(
-        {
-            name
-            for row in subset
-            for name, value in (row.get("answer_metrics") or {}).items()
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
-        }
-    )
-    summary: dict[str, Any] = {"question_count": len(subset)}
-    for name in metric_names:
-        values = [
-            float(row["answer_metrics"][name])
-            for row in subset
-            if row["answer_metrics"].get(name) is not None
-        ]
-        summary[f"mean_{name}"] = statistics.fmean(values) if values else None
-    recalls = [
-        float(row["retrieval_metrics"]["oracle_recall"])
-        for row in subset
-        if row["retrieval_metrics"].get("oracle_recall") is not None
-    ]
-    summary["mean_oracle_recall"] = (
-        statistics.fmean(recalls) if recalls else None
-    )
-    summary["any_hit_count"] = sum(
-        row["retrieval_metrics"]["any_hit"] for row in subset
-    )
-    oracle_subset = [
-        row for row in subset
-        if row["retrieval_metrics"].get("oracle_recall") is not None
-    ]
-    summary["mean_ndcg_at_10"] = (
-        statistics.fmean(
-            row["retrieval_metrics"]["ndcg_at_10"] for row in oracle_subset
-        )
-        if oracle_subset
-        else None
-    )
-    summary["full_coverage_count"] = sum(
-        row["retrieval_metrics"]["full_coverage"] for row in oracle_subset
-    )
-    summary["full_coverage_rate"] = (
-        summary["full_coverage_count"] / len(oracle_subset)
-        if oracle_subset
-        else None
-    )
-    return summary
-
-
-def cmd_evaluate(args: argparse.Namespace) -> int:
-    answers = load_json(args.answers)
-    if answers.get("schema_version") != "repeatmem.answers.v1":
-        raise ValueError("Unsupported answers schema")
-    dataset_path = args.dataset.expanduser().resolve()
-    if answers.get("dataset_sha256") != file_hash(dataset_path):
-        raise ValueError("Evaluation dataset hash mismatch")
-    dataset = load_dataset(dataset_path)
-    by_id = {
-        str(row["question_id"]): row for row in flatten_questions(dataset)
-    }
-    calculate_metrics = _memorydata_metrics(args.memorydata_root)
-    questions = list(by_id.values())
-    judge_client = (
-        require_client(args)
-        if any(
-            str(question.get("benchmark") or "").casefold() == "beam"
-            for question in questions
-        )
-        else None
-    )
-    rows = []
-    for answer_record in answers["records"]:
-        question_id = str(answer_record.get("question_id") or answer_record["corpus_id"])
-        corpus_id = answer_record["corpus_id"]
-        entry = by_id[question_id]
-        conditions = {}
-        for condition in ("baseline", "baseline_repeatmem"):
-            result = answer_record["conditions"][condition]
-            answer_metrics = calculate_metrics(
-                result["prediction"], entry.get("answer")
-            )
-            benchmark = str(entry.get("benchmark") or "longmemeval").casefold()
-            if benchmark == "membench":
-                answer_metrics["choice_accuracy"] = float(
-                    _choice_label(result["prediction"])
-                    == _choice_label(entry.get("answer"))
-                )
-                answer_metrics["predicted_choice"] = _choice_label(
-                    result["prediction"]
-                )
-            elif benchmark == "beam":
-                assert judge_client is not None
-                answer_metrics.update(
-                    _beam_rubric_metrics(
-                        client=judge_client,
-                        args=args,
-                        question=entry,
-                        prediction=result["prediction"],
-                    )
-                )
-            ranked_document_ids = result.get(
-                "ranked_document_ids", result["document_ids"]
-            )
-            conditions[condition] = {
-                "prediction": result["prediction"],
-                "document_ids": result["document_ids"],
-                "ranked_document_ids": ranked_document_ids,
-                "retrieval_metrics": retrieval_metrics(
-                    ranked_document_ids,
-                    entry.get("answer_session_ids") or [],
-                ),
-                "answer_metrics": answer_metrics,
-            }
-        rows.append(
-            {
-                "question_id": question_id,
-                "corpus_id": corpus_id,
-                "benchmark": str(entry.get("benchmark") or "longmemeval"),
-                "question_type": entry.get("question_type"),
-                "conditions": conditions,
-            }
-        )
-    baseline_f1 = {
-        row["question_id"]: row["conditions"]["baseline"]["answer_metrics"]["f1"]
-        for row in rows
-    }
-    repeat_f1 = {
-        row["question_id"]: row["conditions"]["baseline_repeatmem"]["answer_metrics"][
-            "f1"
-        ]
-        for row in rows
-    }
-    differences = [repeat_f1[key] - baseline_f1[key] for key in baseline_f1]
-    benchmark_names = {row["benchmark"].casefold() for row in rows}
-    primary_metric = (
-        "choice_accuracy"
-        if benchmark_names == {"membench"}
-        else "beam_rubric_score"
-        if benchmark_names == {"beam"}
-        else "f1"
-    )
-    primary_differences = []
-    for row in rows:
-        baseline_value = row["conditions"]["baseline"]["answer_metrics"].get(
-            primary_metric
-        )
-        repeat_value = row["conditions"]["baseline_repeatmem"][
-            "answer_metrics"
-        ].get(primary_metric)
-        if baseline_value is not None and repeat_value is not None:
-            primary_differences.append(float(repeat_value) - float(baseline_value))
-    payload = {
-        "schema_version": "repeatmem.evaluation.v1",
-        "created_at": utc_now(),
-        "baseline": answers["baseline"],
-        "dataset": str(dataset_path),
-        "dataset_sha256": file_hash(dataset_path),
-        "answers": str(args.answers.resolve()),
-        "answers_sha256": file_hash(args.answers),
-        "evaluation_implementation": str(
-            args.memorydata_root.resolve() / "utils/eval_other_utils.py"
-        ),
-        "same_questions_answers_model_and_budget": True,
-        "summary": {
-            condition: summarize(rows, condition)
-            for condition in ("baseline", "baseline_repeatmem")
-        },
-        "paired_f1": {
-            "mean_repeatmem_minus_baseline": (
-                statistics.fmean(differences) if differences else None
-            ),
-            "wins": sum(value > 1e-12 for value in differences),
-            "ties": sum(abs(value) <= 1e-12 for value in differences),
-            "losses": sum(value < -1e-12 for value in differences),
-        },
-        "paired_primary_metric": {
-            "metric": primary_metric,
-            "mean_repeatmem_minus_baseline": (
-                statistics.fmean(primary_differences)
-                if primary_differences
-                else None
-            ),
-            "wins": sum(value > 1e-12 for value in primary_differences),
-            "ties": sum(abs(value) <= 1e-12 for value in primary_differences),
-            "losses": sum(value < -1e-12 for value in primary_differences),
-        },
-        "per_query": rows,
-    }
-    atomic_write_json(args.output, payload)
-    print(json.dumps(payload["summary"], ensure_ascii=False, indent=2))
-    return 0
-
-
 def add_model_connection(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--llm-provider",
@@ -2775,7 +2276,7 @@ def parser() -> argparse.ArgumentParser:
         "--key-generator-model",
         "--extractor-model",
         dest="extractor_model",
-        default="gpt-6-luna",
+        default="gpt-5-mini",
         metavar="MODEL",
         help="Model used for NER-only key generation",
     )
@@ -2798,15 +2299,6 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--force", action="store_true")
     add_model_connection(build)
     build.set_defaults(func=cmd_build)
-
-    legacy = commands.add_parser(
-        "import-legacy-index", help="Convert a MemoryData-built RepeatMem index"
-    )
-    legacy.add_argument("--safe-corpus", type=Path, required=True)
-    legacy.add_argument("--legacy-index", type=Path, required=True)
-    legacy.add_argument("--legacy-opaque-corpus", type=Path, required=True)
-    legacy.add_argument("--output-index", type=Path, required=True)
-    legacy.set_defaults(func=cmd_import_legacy_index)
 
     imported = commands.add_parser(
         "import-baseline", help="Validate and import a MemoryData baseline result"
@@ -2856,7 +2348,7 @@ def parser() -> argparse.ArgumentParser:
     augment.add_argument("--baseline-retrieval", type=Path, required=True)
     augment.add_argument("--output-root", type=Path, required=True)
     augment.add_argument("--top-k", type=int)
-    augment.add_argument("--selector-model", default="gpt-6-luna")
+    augment.add_argument("--selector-model", default="gpt-5-mini")
     augment.add_argument("--selector-reasoning-effort", default="none")
     augment.add_argument("--selector-max-completion-tokens", type=int, default=2000)
     augment.add_argument("--selector-validation-retries", type=int, default=1)
@@ -2880,28 +2372,6 @@ def parser() -> argparse.ArgumentParser:
     )
     add_model_connection(augment)
     augment.set_defaults(func=cmd_augment)
-
-    answer = commands.add_parser("answer", help="Answer both conditions from raw sessions")
-    answer.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
-    answer.add_argument("--retrieval", type=Path, required=True)
-    answer.add_argument("--output-root", type=Path, required=True)
-    answer.add_argument("--answer-model", default="gpt-6-luna")
-    answer.add_argument("--answer-reasoning-effort", default="medium")
-    answer.add_argument("--answer-max-completion-tokens", type=int, default=1000)
-    answer.add_argument("--force", action="store_true")
-    add_model_connection(answer)
-    answer.set_defaults(func=cmd_answer)
-
-    evaluate = commands.add_parser("evaluate", help="Evaluate retrieval and answers")
-    evaluate.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
-    evaluate.add_argument("--answers", type=Path, required=True)
-    evaluate.add_argument("--memorydata-root", type=Path, default=DEFAULT_MEMORYDATA)
-    evaluate.add_argument("--output", type=Path, required=True)
-    evaluate.add_argument("--judge-model", default="gpt-4.1-mini")
-    evaluate.add_argument("--judge-reasoning-effort", default=None)
-    evaluate.add_argument("--judge-max-completion-tokens", type=int, default=512)
-    add_model_connection(evaluate)
-    evaluate.set_defaults(func=cmd_evaluate)
     return root
 
 

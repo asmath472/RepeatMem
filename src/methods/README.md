@@ -1,9 +1,7 @@
 # Memory methods
 
 Implement index construction under `memconstruct/` and query-time retrieval and
-merging under `meminference/`. The active constructor is `memconstruct/openie.py`.
-The former card-and-cluster constructor remains in `memconstruct/repeatmem.py`
-only for legacy artifact compatibility and regression coverage.
+merging under `meminference/`. The constructor is `memconstruct/openie.py`.
 
 ## Construction
 

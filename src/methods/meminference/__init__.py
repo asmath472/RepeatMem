@@ -10,7 +10,6 @@ from .selection_expression import (
 from .repeatmem import (
     SELECTION_SYSTEM,
     selection_messages,
-    validate_selected_entity_ids,
     compose_retrieval,
     RepeatIndex,
 )

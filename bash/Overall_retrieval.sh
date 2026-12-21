@@ -36,17 +36,17 @@ BENCHMARK=membench MEMBENCH_AGENT_VIEW=FirstAgent MEMBENCH_SLICE=aggregative MEM
 
 
 # Full-Scan
-export ARTIFACT_ROOT="$PWD/data/artifacts"
+export ARTIFACT_ROOT="$PWD/artifacts"
 export OUT_ROOT="$ARTIFACT_ROOT/full-scan"
 
 #   LongMemEval
 
 BENCHMARKS=longmemeval LIMIT=1 WORKERS=8 LLM_PROVIDER=openai LLM_BASE_URL='' FULL_SCAN_MODEL=gpt-5-mini FULL_SCAN_REASONING_EFFORT=minimal REUSE_RESULT=1 bash bash/Full-scan.sh
 
-# BEAM — 기존 beam/100K-all/input/dataset.json 사용
+# BEAM — artifacts/beam/input/dataset.json 사용
 
 BENCHMARKS=beam LIMIT=1 WORKERS=32 LLM_PROVIDER=openai LLM_BASE_URL='' FULL_SCAN_MODEL=gpt-5-mini FULL_SCAN_REASONING_EFFORT=minimal REUSE_RESULT=1 bash bash/Full-scan.sh
 
-# MemBench — 기존 membench/smoke-aggregative/input/dataset.json 사용
+# MemBench — artifacts/membench/input/dataset.json 사용
 
 BENCHMARKS=membench LIMIT=1 WORKERS=32 LLM_PROVIDER=openai LLM_BASE_URL='' FULL_SCAN_MODEL=gpt-5-mini FULL_SCAN_REASONING_EFFORT=minimal REUSE_RESULT=1 bash bash/Full-scan.sh

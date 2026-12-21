@@ -112,29 +112,13 @@ def metrics_at_k(retrieved: Iterable[Any], oracle: Iterable[Any], k: int) -> dic
 
 
 def ranked_document_ids(result: dict[str, Any], condition: str) -> list[str]:
-    """Return retrieval rank, never the chronological answer-context order.
-
-    Current artifacts carry ``ranked_document_ids`` directly. Earlier v1
-    artifacts only retained ranking in their nested trace and stored
-    ``document_ids`` chronologically for answer prompting.
-    """
+    """Return retrieval rank, never the chronological answer-context order."""
     if result.get("ranked_document_ids") is not None:
         return dedupe(result["ranked_document_ids"])
     trace = result.get("retrieval") or {}
     if trace.get("fused_document_ids_within_budget") is not None:
         return dedupe(trace["fused_document_ids_within_budget"])
-    if condition == "baseline":
-        ranked = trace.get("baseline_fill_ranked_document_ids")
-        if ranked is None:
-            ranked = trace.get("raw_baseline_top_k_ranked_document_ids")
-    else:
-        # Legacy priority fusion: RepeatMem candidates first, then native
-        # baseline candidates; cap to the recorded final retrieval budget.
-        ranked = list(trace.get("repeatmem_document_ids_within_budget") or [])
-        ranked += list(trace.get("baseline_fill_ranked_document_ids") or [])
-        if trace.get("retrieval_budget") is not None:
-            ranked = ranked[:int(trace["retrieval_budget"])]
-    return dedupe(ranked if ranked is not None else result.get("document_ids", []))
+    return dedupe(result.get("document_ids", []))
 
 
 def summarize(rows: list[dict[str, Any]], condition: str, ks: list[int]) -> dict[str, Any]:

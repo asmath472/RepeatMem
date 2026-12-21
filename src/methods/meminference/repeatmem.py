@@ -104,24 +104,6 @@ keys according to the query rather than copying the example:
     ]
 
 
-def validate_selected_entity_ids(
-    response: Any, rows: Sequence[dict[str, Any]]
-) -> list[str]:
-    if not isinstance(response, dict) or not isinstance(
-        response.get("related_entity_ids"), list
-    ):
-        raise ValueError("Selector response must contain related_entity_ids[]")
-    valid = {row["entity_id"] for row in rows}
-    selected = dedupe(response["related_entity_ids"])
-    unknown = set(selected) - valid
-    if unknown:
-        raise ValueError(f"Selector returned unknown entity IDs: {sorted(unknown)}")
-    return selected
-
-
-
-
-
 def compose_retrieval(
     *,
     rows: Sequence[dict[str, Any]],
@@ -130,7 +112,7 @@ def compose_retrieval(
     document_order: dict[str, int],
     baseline_ranked_ids: Sequence[str],
     top_k: int,
-    selected_opaque_document_ids: Sequence[str] | None = None,
+    selected_opaque_document_ids: Sequence[str],
     selection_expression: str | None = None,
     repeatmem_ranking: Sequence[dict[str, Any]] | None = None,
     rrf_kappa: float = 60.0,
@@ -151,18 +133,8 @@ def compose_retrieval(
     selected = dedupe(selected_entity_ids)
     if set(selected) - valid_entities:
         raise ValueError("Selected entity not present in index")
-    if selected_opaque_document_ids is None:
-        selected_set = set(selected)
-        linked_opaque = dedupe(
-            posting["document_id"]
-            for row in rows
-            if row["entity_id"] in selected_set
-            for posting in row.get("postings") or []
-        )
-        selection_document_source = "legacy_selected_key_union"
-    else:
-        linked_opaque = dedupe(str(value) for value in selected_opaque_document_ids)
-        selection_document_source = "truth_cube_soft_union_distance_idf_v1"
+    linked_opaque = dedupe(str(value) for value in selected_opaque_document_ids)
+    selection_document_source = "truth_cube_soft_union_distance_idf_v1"
 
     unknown_opaque = set(linked_opaque) - set(opaque_to_original)
     if unknown_opaque:
@@ -195,9 +167,7 @@ def compose_retrieval(
         "repeatmem_weight": 1.0,
         "requested_retrieval_budget": top_k,
         "retrieval_budget": retrieval_budget,
-        "selection_language": (
-            SELECTION_LANGUAGE if selected_opaque_document_ids is not None else None
-        ),
+        "selection_language": SELECTION_LANGUAGE,
         "selection_expression": selection_expression,
         "selection_document_source": selection_document_source,
         "selected_entity_ids": selected,

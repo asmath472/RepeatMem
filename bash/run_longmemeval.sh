@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# RepeatMem: prepare -> build index -> baseline -> augment -> answer -> evaluate
-# Set RETRIEVAL_ONLY=1 to stop after the augmentation retrieval artifact.
+# RepeatMem retrieval pipeline: prepare -> build index -> baseline -> augment
+# Downstream QA answering and LLM-as-a-Judge evaluation are handled separately
+# by bash/Exp2_downstreamQA_*.sh.
 #
 # Usage (set the API key in your shell, not in this file):
 #   export OPENAI_API_KEY='your_api_key'
@@ -10,14 +11,12 @@
 #   LIMIT=0 BASELINES='a_mem mem0 lightmem' bash bash/run_longmemeval.sh
 #
 # Override the output directory or model:
-#   OUT=/path/to/output ANSWER_MODEL=gpt-6-luna bash bash/run_longmemeval.sh
-# Retrieval only (no answer generation or judge calls):
-#   RETRIEVAL_ONLY=1 TOP_K=20 bash bash/run_longmemeval.sh
+#   OUT=/path/to/output KEY_GENERATOR_MODEL=gpt-5-mini bash bash/run_longmemeval.sh
 # vLLM for RepeatMem construction and query-program generation:
 #   LLM_PROVIDER=vllm LLM_BASE_URL=http://localhost:8000/v1 \
 #   LLM_API_KEY_ENV=VLLM_API_KEY VLLM_API_KEY=token \
-#   KEY_GENERATOR_MODEL=Qwen/Qwen3-8B SELECTOR_MODEL=Qwen/Qwen3-8B \
-#   RETRIEVAL_ONLY=1 REUSE_BASELINE_RESULTS=1 bash bash/run_longmemeval.sh
+#   KEY_GENERATOR_MODEL=Qwen/Qwen2.5-3B-Instruct SELECTOR_MODEL=Qwen/Qwen2.5-3B-Instruct \
+#   REUSE_BASELINE_RESULTS=1 bash bash/run_longmemeval.sh
 #
 # This script makes live API calls and stops on the first failure.
 # Index construction reuses valid caches when inputs and settings match.
@@ -47,16 +46,14 @@ SELECTION_REPLAY="${SELECTION_REPLAY:-}" # Optional read-only expression mapping
 SELECTION_CACHE="${SELECTION_CACHE:-}"   # Default resolved below: OUT/selection-cache.json
 REFRESH_SELECTION_CACHE="${REFRESH_SELECTION_CACHE:-0}"
 
-KEY_GENERATOR_MODEL="${KEY_GENERATOR_MODEL:-${EXTRACTOR_MODEL:-gpt-6-luna}}"
-SELECTOR_MODEL="${SELECTOR_MODEL:-gpt-6-luna}"
+KEY_GENERATOR_MODEL="${KEY_GENERATOR_MODEL:-${EXTRACTOR_MODEL:-gpt-5-mini}}"
+SELECTOR_MODEL="${SELECTOR_MODEL:-gpt-5-mini}"
 SELECTOR_VALIDATION_RETRIES="${SELECTOR_VALIDATION_RETRIES:-1}"
-ANSWER_MODEL="${ANSWER_MODEL:-gpt-6-luna}"
-JUDGE_MODEL="${JUDGE_MODEL:-gpt-4.1-mini}"
 # Override these independently when native baselines use an OpenAI-compatible
 # open-weight model service (for example, vLLM).
-A_MEM_AGENT_CONFIG="${A_MEM_AGENT_CONFIG:-$MD_ROOT/config/gpt6_luna/a_mem.yaml}"
-MEM0_AGENT_CONFIG="${MEM0_AGENT_CONFIG:-$MD_ROOT/config/gpt6_luna/mem0.yaml}"
-LIGHTMEM_AGENT_CONFIG="${LIGHTMEM_AGENT_CONFIG:-$MD_ROOT/config/gpt6_luna/lightmem.yaml}"
+A_MEM_AGENT_CONFIG="${A_MEM_AGENT_CONFIG:-$MD_ROOT/config/gpt5_nano/a_mem.yaml}"
+MEM0_AGENT_CONFIG="${MEM0_AGENT_CONFIG:-$MD_ROOT/config/gpt5_nano/mem0.yaml}"
+LIGHTMEM_AGENT_CONFIG="${LIGHTMEM_AGENT_CONFIG:-$MD_ROOT/config/gpt5_nano/lightmem.yaml}"
 LLM_PROVIDER="${LLM_PROVIDER:-openai}"
 LLM_BASE_URL="${LLM_BASE_URL:-}"
 LLM_API_KEY_ENV="${LLM_API_KEY_ENV:-OPENAI_API_KEY}"
@@ -152,7 +149,7 @@ if [[ "$REUSE_BASELINE_RESULTS" == "1" ]]; then
   baseline_cache_options+=(--reuse-result)
 fi
 
-printf '\n[1/6] Prepare data\n'
+printf '\n[1/4] Prepare data\n'
 PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" prepare \
   --dataset "$DATA" \
   --safe-corpus "$SAFE_CORPUS" \
@@ -161,7 +158,7 @@ PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE
   "${prepare_options[@]}"
 
 # ── 4. Build the RepeatMem index shared across baselines ────────────────
-printf '\n[2/6] Build the RepeatMem index\n'
+printf '\n[2/4] Build the RepeatMem index\n'
 repeatmem_build_started=$SECONDS
 repeatmem_build_status=0
 PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" build-index \
@@ -172,7 +169,7 @@ PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE
   --workers "$WORKERS" \
   "${model_connection_options[@]}" || repeatmem_build_status=$?
 repeatmem_build_seconds=$((SECONDS - repeatmem_build_started))
-printf '[2/6] RepeatMem build wall time: %02d:%02d:%02d (%d seconds)\n' \
+printf '[2/4] RepeatMem build wall time: %02d:%02d:%02d (%d seconds)\n' \
   "$((repeatmem_build_seconds / 3600))" \
   "$(((repeatmem_build_seconds % 3600) / 60))" \
   "$((repeatmem_build_seconds % 60))" \
@@ -200,7 +197,7 @@ for baseline in "${baseline_list[@]}"; do
     mem0) baseline_config="$MEM0_AGENT_CONFIG" ;;
     lightmem) baseline_config="$LIGHTMEM_AGENT_CONFIG" ;;
   esac
-  printf '\n[3/6] %s: Run the native baseline\n' "$baseline"
+  printf '\n[3/4] %s: Run the native baseline\n' "$baseline"
   PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" run-baseline \
     --baseline "$baseline" \
     --dataset "$DATA" \
@@ -216,7 +213,7 @@ for baseline in "${baseline_list[@]}"; do
     --output-root "$OUT/baseline/$baseline"
 
   # Fuse the full native and RepeatMem rankings before applying the final cutoff.
-  printf '\n[4/6] %s: Augment retrieval with RepeatMem\n' "$baseline"
+  printf '\n[4/4] %s: Augment retrieval with RepeatMem\n' "$baseline"
   PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" augment \
     --dataset "$DATA" \
     --safe-corpus "$SAFE_CORPUS" \
@@ -236,40 +233,10 @@ for baseline in "${baseline_list[@]}"; do
     # shared cache instead of regenerating the same selections.
     selection_options=(--selection-cache "$SELECTION_CACHE")
   fi
-
-  if [[ "$RETRIEVAL_ONLY" == "1" ]]; then
-    continue
-  fi
-
-  # Use the same answer model for baseline and baseline + RepeatMem conditions.
-  printf '\n[5/6] %s: Generate answers for both conditions\n' "$baseline"
-  PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" answer \
-    --dataset "$DATA" \
-    --retrieval "$OUT/comparison/$baseline/retrieval.json" \
-    --output-root "$OUT/answers/$baseline" \
-    --answer-model "$ANSWER_MODEL" \
-    --answer-reasoning-effort medium \
-    "${model_connection_options[@]}"
-
-  printf '\n[6/6] %s: Evaluate answer and retrieval performance\n' "$baseline"
-  PYTHONPATH="$RM_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$RM_PY" -m "$RUNNER_MODULE" evaluate \
-    --dataset "$DATA" \
-    --answers "$OUT/answers/$baseline/answers.json" \
-    --memorydata-root "$MD_ROOT" \
-    --judge-model "$JUDGE_MODEL" \
-    "${model_connection_options[@]}" \
-    --output "$OUT/evaluation/$baseline.json"
 done
 
-if [[ "$RETRIEVAL_ONLY" == "1" ]]; then
-  printf '\nRetrieval-only run complete. Retrieval artifacts:\n'
-  for baseline in "${baseline_list[@]}"; do
-    printf '  baseline:  %s/baseline/%s/retrieval.json\n' "$OUT" "$baseline"
-    printf '  RepeatMem: %s/comparison/%s/retrieval.json\n' "$OUT" "$baseline"
-  done
-else
-  printf '\nRun complete. Comparison results:\n'
-  for baseline in "${baseline_list[@]}"; do
-    printf '  %s/evaluation/%s.json\n' "$OUT" "$baseline"
-  done
-fi
+printf '\nRetrieval run complete. Retrieval artifacts:\n'
+for baseline in "${baseline_list[@]}"; do
+  printf '  baseline:  %s/baseline/%s/retrieval.json\n' "$OUT" "$baseline"
+  printf '  RepeatMem: %s/comparison/%s/retrieval.json\n' "$OUT" "$baseline"
+done
